@@ -1,3 +1,4 @@
+use crate::agent::ActionInvocation;
 use fathom_protocol::pb;
 
 #[derive(Debug, Clone, Copy)]
@@ -23,4 +24,22 @@ impl PreparedTurn {
             assistant_stream_ids: Vec::new(),
         }
     }
+}
+
+#[derive(Debug)]
+pub(super) struct CommittedAssistantOutput {
+    pub(super) stream_id: String,
+    pub(super) content: String,
+}
+
+#[derive(Debug)]
+pub(super) struct TurnArtifact {
+    pub(super) action_call_count: usize,
+    pub(super) action_invocations: Vec<ActionInvocation>,
+    pub(super) assistant_outputs: Vec<CommittedAssistantOutput>,
+    pub(super) diagnostics: Vec<String>,
+    pub(super) stream_notes: Vec<serde_json::Value>,
+    pub(super) failed: bool,
+    pub(super) failure_code: String,
+    pub(super) failure_message: String,
 }

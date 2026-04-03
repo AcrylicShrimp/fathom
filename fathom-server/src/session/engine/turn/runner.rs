@@ -1,48 +1,35 @@
-use std::collections::HashMap;
-
 use tokio::sync::broadcast;
 
-use crate::agent::{ModelDeltaEvent, StreamNote};
-use crate::capability_domain::CapabilityDomainActorHandle;
-use crate::runtime::Runtime;
-use crate::session::state::SessionState;
+use crate::agent::{AgentTurnOutcome, ModelDeltaEvent, StreamNote};
+use crate::session::engine::assistant_stream::TurnAssistantStreamEmitter;
+use crate::session::engine::events::{emit_event, emit_execution_update_event};
 use crate::util::now_unix_ms;
 use fathom_protocol::pb;
 
-use super::action_dispatch::TurnActionDispatcher;
-use super::assistant_stream::TurnAssistantStreamEmitter;
-use super::events::{emit_event, emit_execution_update_event};
+use super::types::{CommittedAssistantOutput, TurnArtifact};
 
-pub(super) struct TurnDeltaTransport<'a> {
+pub(super) struct TurnRunner<'a> {
     session_id: String,
     events_tx: &'a broadcast::Sender<pb::SessionEvent>,
     stream_emitter: TurnAssistantStreamEmitter,
     invocation_stream_notes: Vec<serde_json::Value>,
-    streamed_assistant_outputs: Vec<(String, String)>,
-    action_dispatcher: TurnActionDispatcher<'a>,
+    streamed_assistant_outputs: Vec<CommittedAssistantOutput>,
+    action_invocations: Vec<crate::agent::ActionInvocation>,
 }
 
-impl<'a> TurnDeltaTransport<'a> {
+impl<'a> TurnRunner<'a> {
     pub(super) fn new(
-        runtime: &'a Runtime,
-        state: &'a mut SessionState,
         events_tx: &'a broadcast::Sender<pb::SessionEvent>,
-        capability_domain_handles: &'a HashMap<String, CapabilityDomainActorHandle>,
+        session_id: &str,
         turn_id: u64,
     ) -> Self {
-        let session_id = state.session_id.clone();
         Self {
-            session_id,
+            session_id: session_id.to_string(),
             events_tx,
             stream_emitter: TurnAssistantStreamEmitter::new(turn_id),
             invocation_stream_notes: Vec::new(),
             streamed_assistant_outputs: Vec::new(),
-            action_dispatcher: TurnActionDispatcher::new(
-                runtime,
-                state,
-                events_tx,
-                capability_domain_handles,
-            ),
+            action_invocations: Vec::new(),
         }
     }
 
@@ -50,8 +37,7 @@ impl<'a> TurnDeltaTransport<'a> {
         match event {
             ModelDeltaEvent::StreamNote(note) => self.on_stream_note(note),
             ModelDeltaEvent::ActionInvocation(action_invocation) => {
-                self.action_dispatcher
-                    .dispatch_action_invocation(action_invocation);
+                self.action_invocations.push(action_invocation);
             }
             ModelDeltaEvent::ActionArgsDelta(note) => emit_execution_update_event(
                 self.events_tx,
@@ -93,25 +79,40 @@ impl<'a> TurnDeltaTransport<'a> {
                     .on_assistant_text_done(Some(&text), |kind| {
                         emit_event(events_tx, &session_id, kind)
                     });
-                self.streamed_assistant_outputs.push((stream_id, content));
+                self.streamed_assistant_outputs
+                    .push(CommittedAssistantOutput { stream_id, content });
             }
         }
     }
 
-    pub(super) fn invocation_stream_notes(&self) -> &[serde_json::Value] {
-        &self.invocation_stream_notes
-    }
+    pub(super) fn finish(mut self, outcome: AgentTurnOutcome) -> TurnArtifact {
+        let mut assistant_outputs = std::mem::take(&mut self.streamed_assistant_outputs);
+        for output in outcome.assistant_outputs {
+            if output.trim().is_empty() {
+                continue;
+            }
+            if assistant_outputs
+                .last()
+                .is_some_and(|last| last.content == output)
+            {
+                continue;
+            }
+            assistant_outputs.push(CommittedAssistantOutput {
+                stream_id: String::new(),
+                content: output,
+            });
+        }
 
-    pub(super) fn action_dispatches(&self) -> &[serde_json::Value] {
-        self.action_dispatcher.action_dispatches()
-    }
-
-    pub(super) fn flush_action_invocations(&mut self) {
-        self.action_dispatcher.flush_action_invocations();
-    }
-
-    pub(super) fn drain_streamed_assistant_outputs(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.streamed_assistant_outputs)
+        TurnArtifact {
+            action_call_count: outcome.action_call_count,
+            action_invocations: self.action_invocations,
+            assistant_outputs,
+            diagnostics: outcome.diagnostics,
+            stream_notes: self.invocation_stream_notes,
+            failed: outcome.failed,
+            failure_code: outcome.failure_code,
+            failure_message: outcome.failure_message,
+        }
     }
 
     fn on_stream_note(&mut self, note: StreamNote) {
@@ -135,69 +136,37 @@ impl<'a> TurnDeltaTransport<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashMap};
-
     use tokio::sync::broadcast;
 
-    use super::TurnDeltaTransport;
-    use crate::agent::{ActionArgDeltaNote, ActionArgDoneNote, ModelDeltaEvent, StreamNote};
-    use crate::capability_domain::CapabilityDomainActorHandle;
-    use crate::capability_domain::build_default_capability_domain_registry;
-    use crate::runtime::Runtime;
-    use crate::session::SessionState;
-    use crate::util::{default_agent_profile, default_user_profile};
+    use super::TurnRunner;
+    use crate::agent::{
+        ActionArgDeltaNote, ActionArgDoneNote, AgentTurnOutcome, ModelDeltaEvent, StreamNote,
+    };
     use fathom_protocol::pb;
 
-    fn test_state() -> SessionState {
-        let user_id = "user-a".to_string();
-        let registry = build_default_capability_domain_registry(
-            &std::env::current_dir().expect("current directory for registry"),
-        );
-        SessionState::new(
-            "session-1".to_string(),
-            "agent-a".to_string(),
-            vec![user_id.clone()],
-            default_agent_profile("agent-a"),
-            HashMap::from([(user_id.clone(), default_user_profile(&user_id))]),
-            registry
-                .installed_capability_domain_ids()
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-        )
-    }
-
     #[test]
-    fn delta_transport_preserves_event_order_for_stream_notes_argument_updates_and_text_streams() {
-        let runtime = Runtime::new(2, 10);
+    fn turn_runner_preserves_event_order_and_finishes_with_turn_artifact() {
         let (events_tx, mut events_rx) = broadcast::channel(32);
-        let mut state = test_state();
-        let capability_domain_handles = HashMap::<String, CapabilityDomainActorHandle>::new();
-        let mut transport = TurnDeltaTransport::new(
-            &runtime,
-            &mut state,
-            &events_tx,
-            &capability_domain_handles,
-            7,
-        );
+        let mut runner = TurnRunner::new(&events_tx, "session-1", 7);
 
-        transport.handle_model_event(ModelDeltaEvent::StreamNote(StreamNote {
+        runner.handle_model_event(ModelDeltaEvent::StreamNote(StreamNote {
             phase: "agent.test".to_string(),
             detail: "begin".to_string(),
         }));
-        transport.handle_model_event(ModelDeltaEvent::ActionArgsDelta(ActionArgDeltaNote {
+        runner.handle_model_event(ModelDeltaEvent::ActionArgsDelta(ActionArgDeltaNote {
             call_key: "call-key-1".to_string(),
             call_id: Some("call-id-1".to_string()),
             action_id: Some("filesystem__read".to_string()),
             args_delta: "{\"path\":\"".to_string(),
         }));
-        transport.handle_model_event(ModelDeltaEvent::ActionArgsDone(ActionArgDoneNote {
+        runner.handle_model_event(ModelDeltaEvent::ActionArgsDone(ActionArgDoneNote {
             call_key: "call-key-1".to_string(),
             call_id: Some("call-id-1".to_string()),
             action_id: Some("filesystem__read".to_string()),
             args_json: "{\"path\":\"Cargo.toml\"}".to_string(),
         }));
-        transport.handle_model_event(ModelDeltaEvent::AssistantTextDelta("hel".to_string()));
-        transport.handle_model_event(ModelDeltaEvent::AssistantTextDone("hello".to_string()));
+        runner.handle_model_event(ModelDeltaEvent::AssistantTextDelta("hel".to_string()));
+        runner.handle_model_event(ModelDeltaEvent::AssistantTextDone("hello".to_string()));
 
         let mut events = Vec::new();
         while let Ok(event) = events_rx.try_recv() {
@@ -244,10 +213,15 @@ mod tests {
         assert!(assistant_streams[2].delta.is_empty());
         assert!(assistant_streams[2].done);
 
-        let outputs = transport.drain_streamed_assistant_outputs();
-        assert_eq!(
-            outputs,
-            vec![("7:assistant".to_string(), "hello".to_string())]
-        );
+        let artifact = runner.finish(AgentTurnOutcome::success(
+            0,
+            vec!["hello".to_string()],
+            vec!["diag".to_string()],
+        ));
+        assert_eq!(artifact.assistant_outputs.len(), 1);
+        assert_eq!(artifact.assistant_outputs[0].stream_id, "7:assistant");
+        assert_eq!(artifact.assistant_outputs[0].content, "hello");
+        assert_eq!(artifact.diagnostics, vec!["diag".to_string()]);
+        assert_eq!(artifact.stream_notes.len(), 1);
     }
 }

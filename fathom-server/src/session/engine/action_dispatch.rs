@@ -9,110 +9,45 @@ use crate::session::diagnostics::execution_to_json;
 use crate::session::state::SessionState;
 use fathom_protocol::pb;
 
-use super::events::emit_execution_update_event;
-use super::tasks::{
-    QueuedExecutionOutcome, queue_executions, queued_action_output, settled_execution_output,
-};
+use super::execution::{QueuedExecutionOutcome, queue_executions};
 
-pub(super) struct TurnActionDispatcher<'a> {
-    runtime: &'a Runtime,
-    state: &'a mut SessionState,
-    events_tx: &'a broadcast::Sender<pb::SessionEvent>,
-    capability_domain_handles: &'a HashMap<String, CapabilityDomainActorHandle>,
-    pending_action_invocations: Vec<ActionInvocation>,
-    dispatched_actions: Vec<serde_json::Value>,
-}
-
-impl<'a> TurnActionDispatcher<'a> {
-    pub(super) fn new(
-        runtime: &'a Runtime,
-        state: &'a mut SessionState,
-        events_tx: &'a broadcast::Sender<pb::SessionEvent>,
-        capability_domain_handles: &'a HashMap<String, CapabilityDomainActorHandle>,
-    ) -> Self {
-        Self {
-            runtime,
-            state,
-            events_tx,
-            capability_domain_handles,
-            pending_action_invocations: Vec::new(),
-            dispatched_actions: Vec::new(),
-        }
+pub(super) fn dispatch_action_invocations(
+    runtime: &Runtime,
+    state: &mut SessionState,
+    events_tx: &broadcast::Sender<pb::SessionEvent>,
+    capability_domain_handles: &HashMap<String, CapabilityDomainActorHandle>,
+    action_invocations: Vec<ActionInvocation>,
+) -> Vec<serde_json::Value> {
+    if action_invocations.is_empty() {
+        return Vec::new();
     }
 
-    pub(super) fn dispatch_action_invocation(&mut self, action_invocation: ActionInvocation) {
-        self.pending_action_invocations.push(action_invocation);
+    let queued_executions = queue_executions(
+        runtime,
+        state,
+        events_tx,
+        capability_domain_handles,
+        action_invocations,
+    );
+    let mut action_dispatches = Vec::with_capacity(queued_executions.len());
+    for queued in queued_executions {
+        let action_id = queued.execution.action_id.clone();
+        let args_json = queued.execution.args_json.clone();
+        action_dispatches.push(serde_json::json!({
+            "action_id": action_id,
+            "args_json": args_json,
+            "call_key": queued.call_key,
+            "call_id": queued.call_id,
+            "queued_execution": execution_to_json(&queued.execution),
+            "dispatch_outcome": match queued.outcome {
+                QueuedExecutionOutcome::ForegroundAccepted => "foreground_accepted",
+                QueuedExecutionOutcome::BackgroundAccepted => "background_accepted",
+                QueuedExecutionOutcome::Rejected => "rejected",
+            },
+        }));
     }
 
-    pub(super) fn flush_action_invocations(&mut self) {
-        if self.pending_action_invocations.is_empty() {
-            return;
-        }
-
-        let queued_executions = queue_executions(
-            self.runtime,
-            self.state,
-            self.events_tx,
-            self.capability_domain_handles,
-            std::mem::take(&mut self.pending_action_invocations),
-        );
-        for queued in queued_executions {
-            let call_key = queued.call_key.clone();
-            let call_id = queued.call_id.clone();
-            let action_id = queued.execution.action_id.clone();
-            let args_json = queued.execution.args_json.clone();
-            let phase = match queued.outcome {
-                QueuedExecutionOutcome::ForegroundAccepted => None,
-                QueuedExecutionOutcome::BackgroundAccepted => {
-                    Some(pb::ExecutionUpdatePhase::ExecutionBackgrounded)
-                }
-                QueuedExecutionOutcome::Rejected => {
-                    Some(pb::ExecutionUpdatePhase::ExecutionRejected)
-                }
-            };
-            let detail = match phase {
-                Some(pb::ExecutionUpdatePhase::ExecutionBackgrounded) => {
-                    queued_action_output(&queued.execution, call_id.as_deref(), true)
-                }
-                Some(pb::ExecutionUpdatePhase::ExecutionRejected) => settled_execution_output(
-                    &queued.execution,
-                    pb::ExecutionUpdatePhase::ExecutionRejected,
-                ),
-                _ => String::new(),
-            };
-
-            if let Some(phase) = phase {
-                emit_execution_update_event(
-                    self.events_tx,
-                    &self.state.session_id,
-                    phase,
-                    call_key.clone(),
-                    call_id.clone(),
-                    Some(action_id.clone()),
-                    Some(queued.execution.execution_id.clone()),
-                    String::new(),
-                    args_json.clone(),
-                    detail,
-                );
-            }
-            self.dispatched_actions.push(serde_json::json!({
-                "action_id": action_id,
-                "args_json": args_json,
-                "call_key": call_key,
-                "call_id": call_id,
-                "queued_execution": execution_to_json(&queued.execution),
-                "dispatch_outcome": match queued.outcome {
-                    QueuedExecutionOutcome::ForegroundAccepted => "foreground_accepted",
-                    QueuedExecutionOutcome::BackgroundAccepted => "background_accepted",
-                    QueuedExecutionOutcome::Rejected => "rejected",
-                },
-            }));
-        }
-    }
-
-    pub(super) fn action_dispatches(&self) -> &[serde_json::Value] {
-        &self.dispatched_actions
-    }
+    action_dispatches
 }
 
 #[cfg(test)]
@@ -121,7 +56,7 @@ mod tests {
 
     use tokio::sync::{broadcast, mpsc};
 
-    use super::TurnActionDispatcher;
+    use super::dispatch_action_invocations;
     use crate::agent::ActionInvocation;
     use crate::capability_domain::{
         build_default_capability_domain_registry, spawn_capability_domain_actor,
@@ -158,17 +93,20 @@ mod tests {
         let mut state = test_state();
         let capability_domain_handles = HashMap::new();
 
-        let mut dispatcher =
-            TurnActionDispatcher::new(&runtime, &mut state, &events_tx, &capability_domain_handles);
-        dispatcher.dispatch_action_invocation(ActionInvocation {
-            action_id: "shell__run".to_string(),
-            args_json: "{\"command\":\"pwd\",\"background\":true}".to_string(),
-            call_key: "call-key-1".to_string(),
-            call_id: Some("call-id-1".to_string()),
-        });
-        dispatcher.flush_action_invocations();
+        let action_dispatches = dispatch_action_invocations(
+            &runtime,
+            &mut state,
+            &events_tx,
+            &capability_domain_handles,
+            vec![ActionInvocation {
+                action_id: "shell__run".to_string(),
+                args_json: "{\"command\":\"pwd\",\"background\":true}".to_string(),
+                call_key: "call-key-1".to_string(),
+                call_id: Some("call-id-1".to_string()),
+            }],
+        );
 
-        assert_eq!(dispatcher.action_dispatches().len(), 1);
+        assert_eq!(action_dispatches.len(), 1);
 
         let mut execution_update = None;
         while let Ok(event) = events_rx.try_recv() {
@@ -207,15 +145,18 @@ mod tests {
             spawn_capability_domain_actor("shell".to_string(), shell_instance, session_command_tx);
         let capability_domain_handles = HashMap::from([("shell".to_string(), shell_handle)]);
 
-        let mut dispatcher =
-            TurnActionDispatcher::new(&runtime, &mut state, &events_tx, &capability_domain_handles);
-        dispatcher.dispatch_action_invocation(ActionInvocation {
-            action_id: "shell__run".to_string(),
-            args_json: "{\"command\":\"pwd\",\"background\":true}".to_string(),
-            call_key: "call-key-1".to_string(),
-            call_id: Some("call-id-1".to_string()),
-        });
-        dispatcher.flush_action_invocations();
+        let _ = dispatch_action_invocations(
+            &runtime,
+            &mut state,
+            &events_tx,
+            &capability_domain_handles,
+            vec![ActionInvocation {
+                action_id: "shell__run".to_string(),
+                args_json: "{\"command\":\"pwd\",\"background\":true}".to_string(),
+                call_key: "call-key-1".to_string(),
+                call_id: Some("call-id-1".to_string()),
+            }],
+        );
 
         let mut execution_update = None;
         while let Ok(event) = events_rx.try_recv() {

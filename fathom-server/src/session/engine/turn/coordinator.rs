@@ -7,11 +7,9 @@ use crate::runtime::Runtime;
 use crate::session::state::SessionState;
 use fathom_protocol::pb;
 
-use super::super::events::emit_event;
-use super::super::history_flush::flush_history;
 use super::super::profiles::apply_profile_refresh;
+use super::super::publisher::{SessionRecord, publish_record};
 use super::invocation::run_agent_invocation;
-use super::journal::{append_turn_ended_record, append_turn_started_record};
 use super::types::{AgentTurnSummary, PreparedTurn};
 
 pub(super) struct TurnCoordinator<'a> {
@@ -46,8 +44,15 @@ impl<'a> TurnCoordinator<'a> {
             let turn_id = self.allocate_turn_id();
             let turn_triggers = self.drain_turn_triggers();
 
-            append_turn_started_record(self.runtime, self.state, turn_id, &turn_triggers);
-            self.emit_turn_started(turn_id, turn_triggers.len());
+            publish_record(
+                self.runtime,
+                self.state,
+                self.events_tx,
+                SessionRecord::TurnStarted {
+                    turn_id,
+                    turn_triggers: turn_triggers.clone(),
+                },
+            );
 
             let mut prepared = PreparedTurn::new(turn_triggers);
             self.preprocess_triggers(&mut prepared).await;
@@ -100,23 +105,25 @@ impl<'a> TurnCoordinator<'a> {
                 Some(pb::trigger::Kind::RefreshProfile(refresh)) => {
                     let refreshed_user_ids =
                         apply_profile_refresh(self.runtime, self.state, refresh).await;
-                    emit_event(
+                    publish_record(
+                        self.runtime,
+                        self.state,
                         self.events_tx,
-                        &self.state.session_id,
-                        pb::session_event::Kind::ProfileRefreshed(pb::ProfileRefreshedEvent {
+                        SessionRecord::ProfileRefreshed {
                             scope: refresh.scope,
                             refreshed_user_ids,
                             agent_spec_version: self.state.agent_profile_copy.spec_version,
-                        }),
+                        },
                     );
-                    emit_event(
+                    publish_record(
+                        self.runtime,
+                        self.state,
                         self.events_tx,
-                        &self.state.session_id,
-                        pb::session_event::Kind::SystemNotice(pb::SystemNoticeEvent {
-                            level: pb::SystemNoticeLevel::Info as i32,
+                        SessionRecord::SystemNotice {
+                            level: pb::SystemNoticeLevel::Info,
                             code: "profile_refresh".to_string(),
                             message: "profile copies refreshed for this session".to_string(),
-                        }),
+                        },
                     );
                 }
                 _ => prepared.agent_triggers.push(trigger.clone()),
@@ -130,37 +137,32 @@ impl<'a> TurnCoordinator<'a> {
         prepared: PreparedTurn,
         agent_summary: Option<AgentTurnSummary>,
     ) {
-        for (index, output) in prepared.assistant_outputs.iter().enumerate() {
-            let stream_id = prepared
-                .assistant_stream_ids
-                .get(index)
-                .cloned()
-                .unwrap_or_default();
-            emit_event(
+        for trigger in &prepared.turn_triggers {
+            publish_record(
+                self.runtime,
+                self.state,
                 self.events_tx,
-                &self.state.session_id,
-                pb::session_event::Kind::AssistantOutput(pb::AssistantOutputEvent {
-                    content: output.clone(),
-                    stream_id,
-                }),
+                SessionRecord::TriggerConsumed {
+                    trigger: trigger.clone(),
+                },
             );
         }
 
-        flush_history(
-            self.state,
-            &prepared.turn_triggers,
-            &prepared.assistant_outputs,
-        );
-        let reason = format!("processed {} trigger(s)", prepared.turn_triggers.len());
-        emit_event(
-            self.events_tx,
-            &self.state.session_id,
-            pb::session_event::Kind::TurnEnded(pb::TurnEndedEvent {
-                turn_id,
-                reason,
-                history_size: self.state.history.len() as u64,
-            }),
-        );
+        for (index, output) in prepared.assistant_outputs.iter().enumerate() {
+            publish_record(
+                self.runtime,
+                self.state,
+                self.events_tx,
+                SessionRecord::AssistantOutput {
+                    content: output.clone(),
+                    stream_id: prepared
+                        .assistant_stream_ids
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+            );
+        }
 
         let is_quiescent = agent_summary.is_some_and(|summary| {
             summary.assistant_output_count > 0
@@ -171,23 +173,17 @@ impl<'a> TurnCoordinator<'a> {
         if is_quiescent {
             self.state.pending_payload_lookups.clear();
         }
-        append_turn_ended_record(
+        publish_record(
             self.runtime,
             self.state,
-            turn_id,
-            agent_summary,
-            is_quiescent,
-        );
-    }
-
-    fn emit_turn_started(&self, turn_id: u64, trigger_count: usize) {
-        emit_event(
             self.events_tx,
-            &self.state.session_id,
-            pb::session_event::Kind::TurnStarted(pb::TurnStartedEvent {
+            SessionRecord::TurnEnded {
                 turn_id,
-                trigger_count: trigger_count as u64,
-            }),
+                trigger_count: prepared.turn_triggers.len(),
+                action_call_count: agent_summary.map(|summary| summary.action_call_count),
+                assistant_output_count: agent_summary.map(|summary| summary.assistant_output_count),
+                is_quiescent,
+            },
         );
     }
 }
