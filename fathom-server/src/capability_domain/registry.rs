@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::control::ControlPlane;
 
+use super::harness::HarnessDomain;
 use super::system::SystemDomain;
 
 pub const ACTION_BACKGROUND_KEY: &str = "background";
@@ -55,6 +56,7 @@ impl CapabilityDomainRegistry {
         Self::from_domains(vec![
             Arc::new(FilesystemDomain::new()),
             Arc::new(ShellDomain::new()),
+            Arc::new(HarnessDomain::new(control.clone())),
             Arc::new(SystemDomain::new(control)),
             Arc::new(BraveSearchDomain::new()),
             Arc::new(JinaDomain::new()),
@@ -238,6 +240,7 @@ mod tests {
         let tools = registry.tool_definitions_for_domains(&BTreeSet::from([
             "shell".to_string(),
             "filesystem".to_string(),
+            "harness".to_string(),
             "system".to_string(),
         ]));
         let names = tools
@@ -249,6 +252,10 @@ mod tests {
         assert_eq!(names[1], ROOM_PASS_TOOL_NAME);
         assert_eq!(names[2], ROOM_POST_MESSAGE_TOOL_NAME);
         assert!(names.contains(&"filesystem__read"));
+        assert!(names.contains(&"harness__create_schedule"));
+        assert!(names.contains(&"harness__update_global_config"));
+        assert!(names.contains(&"harness__update_room"));
+        assert!(names.contains(&"harness__upsert_managed_agent"));
         assert!(names.contains(&"shell__run"));
         assert!(names.contains(&"system__get_execution"));
         assert!(!names.contains(&"brave_search__web_search"));

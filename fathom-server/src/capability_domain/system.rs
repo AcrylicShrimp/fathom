@@ -8,8 +8,8 @@ use fathom_protocol::{ActorId, Execution, ExecutionId, ExecutionStatus, RoomId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::{invalid_args, map_app_error, parse_args};
 use crate::control::ControlPlane;
-use crate::error::AppError;
 use crate::util::truncate_utf8_head_tail;
 
 pub const SYSTEM_CAPABILITY_DOMAIN_ID: &str = "system";
@@ -398,14 +398,6 @@ fn format_preview(raw: &str) -> (String, bool) {
     (preview, truncated)
 }
 
-fn parse_args<T: for<'de> Deserialize<'de>>(
-    action_id: &str,
-    args: Value,
-) -> Result<T, CapabilityActionResult> {
-    serde_json::from_value(args)
-        .map_err(|error| invalid_args(format!("failed to parse args for `{action_id}`: {error}")))
-}
-
 fn parse_status(raw: &str) -> Result<ExecutionStatus, CapabilityActionResult> {
     match raw.trim() {
         "pending" => Ok(ExecutionStatus::Pending),
@@ -414,26 +406,6 @@ fn parse_status(raw: &str) -> Result<ExecutionStatus, CapabilityActionResult> {
         "failed" => Ok(ExecutionStatus::Failed),
         "canceled" => Ok(ExecutionStatus::Canceled),
         other => Err(invalid_args(format!("invalid execution status `{other}`"))),
-    }
-}
-
-fn invalid_args(msg: impl Into<String>) -> CapabilityActionResult {
-    CapabilityActionResult::input_error("invalid_args", msg, None, 0)
-}
-
-fn map_app_error(err: AppError) -> CapabilityActionResult {
-    match err {
-        AppError::BadRequest(msg) => {
-            CapabilityActionResult::input_error("invalid_args", msg, None, 0)
-        }
-        AppError::NotFound(msg) => CapabilityActionResult::input_error("not_found", msg, None, 0),
-        AppError::Forbidden(msg) | AppError::Unauthorized(msg) => {
-            CapabilityActionResult::runtime_error("forbidden", msg, None, 0)
-        }
-        AppError::Conflict { message, .. } => {
-            CapabilityActionResult::runtime_error("conflict", message, None, 0)
-        }
-        AppError::Internal(msg) => CapabilityActionResult::runtime_error("internal", msg, None, 0),
     }
 }
 
