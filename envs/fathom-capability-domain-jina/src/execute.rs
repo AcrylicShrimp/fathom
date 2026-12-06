@@ -1,13 +1,12 @@
 mod error;
 mod http;
-mod result;
 
 #[cfg(test)]
 mod tests;
 
 use fathom_capability_domain::CapabilityActionResult;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use self::error::JinaError;
 use self::http::{HARD_DEFAULT_TARGET_SELECTOR, ReadRequest, ReadRequestOptions, run_reader};
@@ -30,10 +29,6 @@ struct ReadUrlArgs {
     timeout_ms: Option<u64>,
 }
 
-const ADVISORY: &str = "Content may be low quality. It may require retry with custom filters.";
-const HARD_PROFILE: &str = "hard_default";
-const SOFT_PROFILE: &str = "soft_default";
-
 pub async fn execute_action(
     action_name: &str,
     args_json: &str,
@@ -49,40 +44,26 @@ pub async fn execute_action(
 async fn execute_read_url(args_json: &str, execution_timeout_ms: u64) -> CapabilityActionResult {
     let args = match parse_args::<ReadUrlArgs>(args_json, "jina__read_url") {
         Ok(args) => args,
-        Err(error) => return result::failure("read_url", &error, None, vec![], ADVISORY),
+        Err(error) => return map_error(&error),
     };
 
     let url = args.url.trim();
     if url.is_empty() {
-        return result::failure(
-            "read_url",
-            &JinaError::invalid_args("jina__read_url.url must be a non-empty string"),
-            None,
-            vec![],
-            ADVISORY,
-        );
+        return map_error(&JinaError::invalid_args(
+            "jina__read_url.url must be a non-empty string",
+        ));
     }
     if let Err(error) = validate_http_url("jina__read_url.url", url) {
-        return result::failure(
-            "read_url",
-            &JinaError::invalid_args(error),
-            None,
-            vec![],
-            ADVISORY,
-        );
+        return map_error(&JinaError::invalid_args(error));
     }
     if execution_timeout_ms == 0 {
-        return result::failure(
-            "read_url",
-            &JinaError::internal("jina reader execution timeout must be > 0"),
-            None,
-            vec![],
-            ADVISORY,
-        );
+        return map_error(&JinaError::internal(
+            "jina reader execution timeout must be > 0",
+        ));
     }
     let timeout_ms = match resolve_timeout_ms(args.timeout_ms, execution_timeout_ms) {
         Ok(timeout_ms) => timeout_ms,
-        Err(error) => return result::failure("read_url", &error, None, vec![], ADVISORY),
+        Err(error) => return map_error(&error),
     };
 
     let base_options = ReadRequestOptions {
@@ -95,29 +76,17 @@ async fn execute_read_url(args_json: &str, execution_timeout_ms: u64) -> Capabil
         with_links_summary: true,
     };
 
-    let mut attempts = Vec::new();
     let hard_options = hard_profile_options(&base_options);
     let hard_request = ReadRequest {
         source_url: url.to_string(),
         timeout_ms,
         max_content_bytes: JINA_MAX_CONTENT_BYTES,
-        options: hard_options.clone(),
+        options: hard_options,
     };
     match run_reader(hard_request).await {
-        Ok(data) => {
-            attempts.push(success_attempt(HARD_PROFILE, &hard_options, &data));
-            return result::success("read_url", data, attempts, 0, false, ADVISORY);
-        }
-        Err(error) => {
-            attempts.push(failed_attempt(HARD_PROFILE, &hard_options, &error));
-            if !should_fallback_to_soft(&error) {
-                let request_info = json!({
-                    "source_url": url,
-                    "max_content_bytes": JINA_MAX_CONTENT_BYTES,
-                });
-                return result::failure("read_url", &error, Some(request_info), attempts, ADVISORY);
-            }
-        }
+        Ok(data) => return CapabilityActionResult::success(format_reader_output(&data), 0),
+        Err(error) if !should_fallback_to_soft(&error) => return map_error(&error),
+        Err(_) => {}
     }
 
     let soft_options = soft_profile_options(&base_options);
@@ -125,21 +94,54 @@ async fn execute_read_url(args_json: &str, execution_timeout_ms: u64) -> Capabil
         source_url: url.to_string(),
         timeout_ms,
         max_content_bytes: JINA_MAX_CONTENT_BYTES,
-        options: soft_options.clone(),
+        options: soft_options,
     };
     match run_reader(soft_request).await {
-        Ok(data) => {
-            attempts.push(success_attempt(SOFT_PROFILE, &soft_options, &data));
-            result::success("read_url", data, attempts, 1, true, ADVISORY)
-        }
-        Err(error) => {
-            attempts.push(failed_attempt(SOFT_PROFILE, &soft_options, &error));
-            let request_info = json!({
-                "source_url": url,
-                "max_content_bytes": JINA_MAX_CONTENT_BYTES,
-            });
-            result::failure("read_url", &error, Some(request_info), attempts, ADVISORY)
-        }
+        Ok(data) => CapabilityActionResult::success(format_reader_output(&data), 0),
+        Err(error) => map_error(&error),
+    }
+}
+
+fn format_reader_output(data: &Value) -> String {
+    let url = data
+        .get("resolved_url")
+        .or_else(|| data.get("source_url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let title = data.get("title").and_then(Value::as_str);
+    let truncated = data
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let content = data
+        .get("content_markdown")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let mut out = format!(
+        "url: {url} | bytes: {} | truncated: {truncated}",
+        content.len()
+    );
+    if let Some(title) = title
+        && !title.is_empty()
+    {
+        out.push_str(&format!("\ntitle: {title}"));
+    }
+    out.push_str("\n---\n");
+    out.push_str(content);
+    out
+}
+
+fn map_error(error: &JinaError) -> CapabilityActionResult {
+    let detail = error
+        .details()
+        .and_then(|d| d.get("response_body_preview"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if error.code() == "invalid_args" {
+        CapabilityActionResult::input_error(error.code(), error.message(), detail, 0)
+    } else {
+        CapabilityActionResult::runtime_error(error.code(), error.message(), detail, 0)
     }
 }
 
@@ -190,28 +192,4 @@ fn resolve_timeout_ms(
         ))),
         Some(value) => Ok(value),
     }
-}
-
-fn success_attempt(profile: &str, options: &ReadRequestOptions, data: &Value) -> Value {
-    json!({
-        "profile": profile,
-        "succeeded": true,
-        "effective_headers": options.headers_json(),
-        "provider_code": data.get("provider_code").cloned().unwrap_or(Value::Null),
-        "provider_status": data.get("provider_status").cloned().unwrap_or(Value::Null),
-        "warning": ADVISORY,
-    })
-}
-
-fn failed_attempt(profile: &str, options: &ReadRequestOptions, error: &JinaError) -> Value {
-    json!({
-        "profile": profile,
-        "succeeded": false,
-        "effective_headers": options.headers_json(),
-        "error": {
-            "code": error.code(),
-            "message": error.message(),
-            "details": error.details().cloned().unwrap_or(Value::Null),
-        },
-    })
 }

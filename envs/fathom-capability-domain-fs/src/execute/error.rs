@@ -20,6 +20,10 @@ impl FsError {
         Self::new("invalid_path", message)
     }
 
+    pub(crate) fn workspace_not_attached(message: impl Into<String>) -> Self {
+        Self::new("workspace_not_attached", message)
+    }
+
     pub(crate) fn not_found(message: impl Into<String>) -> Self {
         Self::new("not_found", message)
     }

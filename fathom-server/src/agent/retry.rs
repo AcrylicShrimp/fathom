@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::util::now_unix_ms;
 
 #[derive(Debug, Clone)]
-pub(crate) struct RetryPolicy {
+pub struct RetryPolicy {
     max_retries: usize,
     base_delay_ms: u64,
     max_delay_ms: u64,
@@ -11,7 +11,7 @@ pub(crate) struct RetryPolicy {
 }
 
 impl RetryPolicy {
-    pub(crate) fn conservative() -> Self {
+    pub fn conservative() -> Self {
         Self {
             max_retries: 2,
             base_delay_ms: 400,
@@ -20,11 +20,11 @@ impl RetryPolicy {
         }
     }
 
-    pub(crate) fn max_retries(&self) -> usize {
+    pub fn max_retries(&self) -> usize {
         self.max_retries
     }
 
-    pub(crate) fn compute_delay(&self, attempt: usize, retry_after: Option<Duration>) -> Duration {
+    pub fn compute_delay(&self, attempt: usize, retry_after: Option<Duration>) -> Duration {
         if let Some(retry_after) = retry_after {
             return retry_after;
         }
@@ -36,7 +36,7 @@ impl RetryPolicy {
         let jitter = if self.jitter_ms == 0 {
             0
         } else {
-            (now_unix_ms().unsigned_abs() % self.jitter_ms) as u64
+            now_unix_ms().unsigned_abs() % self.jitter_ms
         };
 
         Duration::from_millis(bounded.saturating_add(jitter))

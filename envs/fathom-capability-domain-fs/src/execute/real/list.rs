@@ -1,29 +1,37 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use fathom_protocol::format_workspace_uri;
 
 use super::super::error::FsError;
 use super::super::path::{ParsedPath, resolve_target_path};
 use super::ListOptions;
 use super::common::{is_hidden_name, map_io_error, path_for_output};
 
+struct ListedEntry {
+    uri: String,
+    kind: &'static str,
+    size: Option<u64>,
+}
+
 pub(crate) fn list(
     path: &ParsedPath,
     options: ListOptions,
-    capability_domain_state: &Value,
-) -> Result<Value, FsError> {
-    let (base_path, target) = resolve_target_path(capability_domain_state, &path.rel_path)?;
+    workspaces: &BTreeMap<String, PathBuf>,
+) -> Result<String, FsError> {
+    let (base_path, target) = resolve_target_path(workspaces, path)?;
     let metadata = fs::metadata(&target).map_err(map_io_error)?;
     if !metadata.is_dir() {
         return Err(FsError::not_directory(format!(
             "`{}` is not a directory",
-            path.normalized_path()
+            path.normalized_uri()
         )));
     }
 
     let mut entries = Vec::new();
     collect_dir_entries(
+        &path.alias,
         &base_path,
         &target,
         options.recursive,
@@ -31,38 +39,37 @@ pub(crate) fn list(
         &mut entries,
     )?;
 
-    entries.sort_by(|a, b| {
-        let a = a
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let b = b
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        a.cmp(&b)
-    });
-
+    entries.sort_by(|a, b| a.uri.cmp(&b.uri));
     let truncated = entries.len() > options.max_entries;
     if truncated {
         entries.truncate(options.max_entries);
     }
 
-    Ok(json!({
-        "entries": entries,
-        "truncated": truncated,
-        "next_cursor": Value::Null,
-    }))
+    let mut out = format!(
+        "path: {} | entries: {} | truncated: {truncated}",
+        path.normalized_uri(),
+        entries.len()
+    );
+    if entries.is_empty() {
+        out.push_str("\n(empty)");
+        return Ok(out);
+    }
+    for entry in entries {
+        match entry.size {
+            Some(size) => out.push_str(&format!("\n{:5} {} ({size} bytes)", entry.kind, entry.uri)),
+            None => out.push_str(&format!("\n{:5} {}", entry.kind, entry.uri)),
+        }
+    }
+    Ok(out)
 }
 
 fn collect_dir_entries(
+    alias: &str,
     base_path: &Path,
     directory: &Path,
     recursive: bool,
     include_hidden: bool,
-    entries: &mut Vec<Value>,
+    entries: &mut Vec<ListedEntry>,
 ) -> Result<(), FsError> {
     let mut children = fs::read_dir(directory)
         .map_err(map_io_error)?
@@ -87,21 +94,25 @@ fn collect_dir_entries(
 
         let rel_path = entry_path
             .strip_prefix(base_path)
-            .map_err(|_| FsError::permission_denied("path escaped filesystem base path"))?;
+            .map_err(|_| FsError::permission_denied("path escaped workspace root"))?;
         let rel_string = path_for_output(rel_path);
-        let mut entry_json = json!({
-            "path": rel_string,
-            "name": child.file_name().to_string_lossy().to_string(),
-            "kind": kind,
-        });
-        if entry_type.is_file() {
-            let size = child.metadata().map_err(map_io_error)?.len();
-            entry_json["size"] = json!(size);
-        }
-        entries.push(entry_json);
+        let uri = format_workspace_uri(alias, &rel_string);
+        let size = if entry_type.is_file() {
+            Some(child.metadata().map_err(map_io_error)?.len())
+        } else {
+            None
+        };
+        entries.push(ListedEntry { uri, kind, size });
 
         if recursive && entry_type.is_dir() {
-            collect_dir_entries(base_path, &entry_path, recursive, include_hidden, entries)?;
+            collect_dir_entries(
+                alias,
+                base_path,
+                &entry_path,
+                recursive,
+                include_hidden,
+                entries,
+            )?;
         }
     }
 

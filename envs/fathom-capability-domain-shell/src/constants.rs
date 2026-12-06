@@ -1,6 +1,6 @@
-pub(crate) const ACTION_DESIRED_TIMEOUT_MS: u64 = 20_000;
-pub(crate) const DEFAULT_MAX_STDOUT_BYTES: usize = 65_536;
-pub(crate) const DEFAULT_MAX_STDERR_BYTES: usize = 65_536;
+pub(crate) const DEFAULT_EXECUTION_TIMEOUT_MS: u64 = 120_000;
+pub(crate) const DEFAULT_MAX_STDOUT_BYTES: usize = 262_144;
+pub(crate) const DEFAULT_MAX_STDERR_BYTES: usize = 262_144;
 pub(crate) const MAX_ENV_VARS: usize = 128;
 pub(crate) const MAX_COMMAND_BYTES: usize = 16_384;
 

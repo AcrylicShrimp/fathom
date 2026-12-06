@@ -11,7 +11,8 @@ use super::error::ShellError;
 
 #[derive(Debug, Clone)]
 pub(crate) struct RealRunOptions {
-    pub(crate) timeout_ms: u64,
+    /// None = unlimited (run until exit or cancellation).
+    pub(crate) timeout_ms: Option<u64>,
     pub(crate) env_overrides: BTreeMap<String, String>,
     pub(crate) max_stdout_bytes: usize,
     pub(crate) max_stderr_bytes: usize,
@@ -64,22 +65,29 @@ pub(crate) async fn run_command(
     let stderr_task = tokio::spawn(capture_stream(stderr, options.max_stderr_bytes));
 
     let start = Instant::now();
-    let wait_result = timeout(Duration::from_millis(options.timeout_ms), child.wait()).await;
-    let (timed_out, status) = match wait_result {
-        Ok(waited) => (
-            false,
-            waited.map_err(|error| {
-                ShellError::execution_failed(format!("failed to wait for command: {error}"))
-            })?,
-        ),
-        Err(_) => {
-            let _ = child.start_kill();
+    let (timed_out, status) = match options.timeout_ms {
+        Some(ms) => match timeout(Duration::from_millis(ms), child.wait()).await {
+            Ok(waited) => (
+                false,
+                waited.map_err(|error| {
+                    ShellError::execution_failed(format!("failed to wait for command: {error}"))
+                })?,
+            ),
+            Err(_) => {
+                let _ = child.start_kill();
+                let status = child.wait().await.map_err(|error| {
+                    ShellError::execution_failed(format!(
+                        "failed to wait for command after timeout: {error}"
+                    ))
+                })?;
+                (true, status)
+            }
+        },
+        None => {
             let status = child.wait().await.map_err(|error| {
-                ShellError::execution_failed(format!(
-                    "failed to wait for command after timeout: {error}"
-                ))
+                ShellError::execution_failed(format!("failed to wait for command: {error}"))
             })?;
-            (true, status)
+            (false, status)
         }
     };
 

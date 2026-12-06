@@ -7,7 +7,7 @@ pub(crate) fn definition() -> CapabilityActionDefinition {
     CapabilityActionDefinition {
         key: FS_LIST_ACTION_KEY,
         action_name: "list",
-        description: "List directory entries at a non-empty relative path under the current base path; use `.` for the root directory. Supports recursive listing, hidden entries, and bounded results.",
+        description: "List directory entries at a workspace URI (`workspace://<alias>` or `workspace://<alias>/<subpath>`). Supports recursive listing, hidden entries, and bounded results.",
         input_schema: json!({
             "type": "object",
             "properties": {

@@ -1,41 +1,33 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionSuccess {
-    pub payload: Value,
+    pub output: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActionInputError {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionFailure {
     pub code: String,
     pub message: String,
-    pub details: Option<Value>,
+    pub output: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActionRuntimeError {
-    pub code: String,
-    pub message: String,
-    pub details: Option<Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionError {
-    InputError(ActionInputError),
-    RuntimeError(ActionRuntimeError),
+    InputError(ActionFailure),
+    RuntimeError(ActionFailure),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityActionResult {
     pub outcome: Result<ActionSuccess, ActionError>,
     pub execution_time_ms: u64,
 }
 
 impl CapabilityActionResult {
-    pub fn success(payload: Value, execution_time_ms: u64) -> Self {
+    pub fn success(output: impl Into<String>, execution_time_ms: u64) -> Self {
         Self {
-            outcome: Ok(ActionSuccess { payload }),
+            outcome: Ok(ActionSuccess {
+                output: output.into(),
+            }),
             execution_time_ms,
         }
     }
@@ -43,14 +35,14 @@ impl CapabilityActionResult {
     pub fn input_error(
         code: impl Into<String>,
         message: impl Into<String>,
-        details: Option<Value>,
+        output: Option<String>,
         execution_time_ms: u64,
     ) -> Self {
         Self {
-            outcome: Err(ActionError::InputError(ActionInputError {
+            outcome: Err(ActionError::InputError(ActionFailure {
                 code: code.into(),
                 message: message.into(),
-                details,
+                output,
             })),
             execution_time_ms,
         }
@@ -59,14 +51,14 @@ impl CapabilityActionResult {
     pub fn runtime_error(
         code: impl Into<String>,
         message: impl Into<String>,
-        details: Option<Value>,
+        output: Option<String>,
         execution_time_ms: u64,
     ) -> Self {
         Self {
-            outcome: Err(ActionError::RuntimeError(ActionRuntimeError {
+            outcome: Err(ActionError::RuntimeError(ActionFailure {
                 code: code.into(),
                 message: message.into(),
-                details,
+                output,
             })),
             execution_time_ms,
         }

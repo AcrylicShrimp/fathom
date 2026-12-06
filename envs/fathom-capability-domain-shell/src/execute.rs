@@ -1,20 +1,19 @@
 mod error;
 mod path;
 mod real;
-mod result;
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use fathom_capability_domain::CapabilityActionResult;
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 use self::error::ShellError;
 use self::path::{ParsedPath, parse_path, resolve_target_dir};
-use self::real::{RealRunOptions, run_command};
+use self::real::{CommandExecution, RealRunOptions, run_command};
 use crate::constants::{
     DEFAULT_MAX_STDERR_BYTES, DEFAULT_MAX_STDOUT_BYTES, MAX_COMMAND_BYTES, MAX_ENV_VARS,
     is_valid_env_key,
@@ -24,84 +23,78 @@ use crate::constants::{
 #[serde(deny_unknown_fields)]
 struct RunArgs {
     command: String,
-    path: Option<String>,
+    path: String,
+    timeout_ms: Option<u64>,
     env: Option<BTreeMap<String, String>>,
 }
 
 pub async fn execute_action(
     action_name: &str,
     args_json: &str,
-    capability_domain_state: &Value,
-    execution_timeout_ms: u64,
+    workspaces: &BTreeMap<String, PathBuf>,
+    default_timeout_ms: u64,
 ) -> Option<CapabilityActionResult> {
     match action_name {
-        "run" => Some(execute_run(args_json, capability_domain_state, execution_timeout_ms).await),
+        "run" => Some(execute_run(args_json, workspaces, default_timeout_ms).await),
         _ => None,
     }
 }
 
 async fn execute_run(
     args_json: &str,
-    capability_domain_state: &Value,
-    execution_timeout_ms: u64,
+    workspaces: &BTreeMap<String, PathBuf>,
+    default_timeout_ms: u64,
 ) -> CapabilityActionResult {
     let args = match parse_args::<RunArgs>(args_json, "shell__run") {
         Ok(args) => args,
-        Err(error) => return result::failure("run", None, &error, None),
+        Err(error) => return map_error(&error, None, 0),
     };
 
     let command = args.command.trim();
     if command.is_empty() {
         let error = ShellError::invalid_args("shell__run.command must be a non-empty string");
-        return result::failure("run", None, &error, None);
+        return map_error(&error, None, 0);
     }
     if command.len() > MAX_COMMAND_BYTES {
         let error = ShellError::invalid_args(format!(
             "shell__run.command must be <= {MAX_COMMAND_BYTES} bytes"
         ));
-        return result::failure("run", None, &error, None);
+        return map_error(&error, None, 0);
     }
 
-    let path = args.path.unwrap_or_else(|| ".".to_string());
-    let parsed = match parse_path(&path) {
+    let parsed = match parse_path(&args.path) {
         Ok(parsed) => parsed,
-        Err(error) => return result::failure("run", Some(path.as_str()), &error, None),
+        Err(error) => return map_error(&error, None, 0),
     };
 
-    let timeout_ms = execution_timeout_ms;
-    if timeout_ms == 0 {
-        let error = ShellError::invalid_args("shell execution timeout must be greater than zero");
-        return result::failure("run", Some(parsed.normalized_path()), &error, None);
+    let timeout_ms = match args.timeout_ms {
+        Some(0) => None,
+        Some(ms) => Some(ms),
+        None => Some(default_timeout_ms),
+    };
+    if let Some(0) = timeout_ms {
+        let error = ShellError::invalid_args("default shell execution timeout must be > 0");
+        return map_error(&error, None, 0);
     }
+
     let env_overrides = match parse_env_overrides(args.env) {
         Ok(value) => value,
-        Err(error) => {
-            return result::failure("run", Some(parsed.normalized_path()), &error, None);
-        }
+        Err(error) => return map_error(&error, None, 0),
     };
 
-    execute_run_on_path(
-        parsed,
-        command,
-        timeout_ms,
-        env_overrides,
-        capability_domain_state,
-    )
-    .await
+    execute_run_on_path(parsed, command, timeout_ms, env_overrides, workspaces).await
 }
 
 async fn execute_run_on_path(
     parsed: ParsedPath,
     command: &str,
-    timeout_ms: u64,
+    timeout_ms: Option<u64>,
     env_overrides: BTreeMap<String, String>,
-    capability_domain_state: &Value,
+    workspaces: &BTreeMap<String, PathBuf>,
 ) -> CapabilityActionResult {
-    let (_base, target_dir) = match resolve_target_dir(capability_domain_state, &parsed.rel_path) {
+    let (_base, target_dir) = match resolve_target_dir(workspaces, &parsed) {
         Ok(paths) => paths,
-        Err(error) => {
-            return result::failure("run", Some(parsed.normalized_path()), &error, None);
-        }
+        Err(error) => return map_error(&error, None, 0),
     };
 
     let options = RealRunOptions {
@@ -113,38 +106,86 @@ async fn execute_run_on_path(
 
     let execution = match run_command(command, &target_dir, &options).await {
         Ok(execution) => execution,
-        Err(error) => {
-            return result::failure("run", Some(parsed.normalized_path()), &error, None);
-        }
+        Err(error) => return map_error(&error, None, 0),
     };
 
-    let data = json!({
-        "command": command,
-        "effective_cwd": target_dir.display().to_string(),
-        "exit_code": execution.exit_code,
-        "stdout": execution.stdout.text,
-        "stderr": execution.stderr.text,
-        "stdout_truncated_bytes": execution.stdout.truncated_bytes,
-        "stderr_truncated_bytes": execution.stderr.truncated_bytes,
-        "duration_ms": execution.duration_ms,
-        "timed_out": execution.timed_out,
-    });
-
+    let formatted = format_execution_output(parsed.normalized_uri(), &execution);
     if execution.timed_out {
-        let error = ShellError::timeout(format!("command timed out after {timeout_ms}ms"))
-            .with_details(json!({ "timeout_ms": timeout_ms }));
-        return result::failure("run", Some(parsed.normalized_path()), &error, Some(data));
+        let limit_desc = timeout_ms
+            .map(|ms| format!("{ms}ms"))
+            .unwrap_or_else(|| "limit".to_string());
+        let error = ShellError::timeout(format!("command timed out after {limit_desc}"));
+        return map_error(&error, Some(formatted), execution.duration_ms);
     }
 
     if execution.exit_code != Some(0) {
         let error = ShellError::execution_failed(format!(
-            "command exited with non-zero status {}",
+            "command exited with status {}",
             format_exit_code(execution.exit_code)
         ));
-        return result::failure("run", Some(parsed.normalized_path()), &error, Some(data));
+        return map_error(&error, Some(formatted), execution.duration_ms);
     }
 
-    result::success("run", parsed.normalized_path(), data)
+    CapabilityActionResult::success(formatted, execution.duration_ms)
+}
+
+fn format_execution_output(cwd_uri: &str, execution: &CommandExecution) -> String {
+    let status_label = if execution.timed_out {
+        "timeout".to_string()
+    } else {
+        format_exit_code(execution.exit_code)
+    };
+    let mut out = format!(
+        "cwd: {cwd_uri} | exit_code: {status_label} | duration_ms: {}",
+        execution.duration_ms
+    );
+
+    if !execution.stdout.text.is_empty() || execution.stdout.truncated_bytes > 0 {
+        out.push_str("\n[stdout]\n");
+        out.push_str(execution.stdout.text.trim_end_matches('\n'));
+        if execution.stdout.truncated_bytes > 0 {
+            out.push_str(&format!(
+                "\n... [stdout truncated at capture limit; {} bytes omitted]",
+                execution.stdout.truncated_bytes
+            ));
+        }
+    }
+
+    if !execution.stderr.text.is_empty() || execution.stderr.truncated_bytes > 0 {
+        out.push_str("\n[stderr]\n");
+        out.push_str(execution.stderr.text.trim_end_matches('\n'));
+        if execution.stderr.truncated_bytes > 0 {
+            out.push_str(&format!(
+                "\n... [stderr truncated at capture limit; {} bytes omitted]",
+                execution.stderr.truncated_bytes
+            ));
+        }
+    }
+
+    if execution.stdout.text.is_empty()
+        && execution.stderr.text.is_empty()
+        && execution.stdout.truncated_bytes == 0
+        && execution.stderr.truncated_bytes == 0
+    {
+        out.push_str("\n(no output)");
+    }
+
+    out
+}
+
+fn map_error(
+    error: &ShellError,
+    output: Option<String>,
+    duration_ms: u64,
+) -> CapabilityActionResult {
+    if matches!(
+        error.code(),
+        "invalid_args" | "invalid_path" | "workspace_not_attached"
+    ) {
+        CapabilityActionResult::input_error(error.code(), error.message(), output, duration_ms)
+    } else {
+        CapabilityActionResult::runtime_error(error.code(), error.message(), output, duration_ms)
+    }
 }
 
 fn parse_env_overrides(
@@ -179,5 +220,5 @@ fn parse_args<T: for<'de> Deserialize<'de>>(
 
 fn format_exit_code(code: Option<i32>) -> String {
     code.map(|value| value.to_string())
-        .unwrap_or_else(|| "terminated by signal".to_string())
+        .unwrap_or_else(|| "signal".to_string())
 }

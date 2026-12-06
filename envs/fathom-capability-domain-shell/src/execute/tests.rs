@@ -1,118 +1,153 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
 use fathom_capability_domain::{ActionError, CapabilityActionResult};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::execute_action;
 
-fn outcome_payload(outcome: &CapabilityActionResult) -> Value {
+fn expect_success_output(outcome: &CapabilityActionResult) -> &str {
     match &outcome.outcome {
-        Ok(success) => success.payload.clone(),
-        Err(ActionError::InputError(error)) => error.details.clone().unwrap_or_else(
-            || json!({ "error": { "code": error.code, "message": error.message } }),
-        ),
-        Err(ActionError::RuntimeError(error)) => error.details.clone().unwrap_or_else(
-            || json!({ "error": { "code": error.code, "message": error.message } }),
-        ),
+        Ok(success) => &success.output,
+        Err(err) => panic!("expected success, got error: {err:?}"),
     }
+}
+
+fn workspaces_map(alias: &str, root: PathBuf) -> BTreeMap<String, PathBuf> {
+    BTreeMap::from([(alias.to_string(), root)])
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn shell_run_echo_succeeds() {
+async fn shell_run_echo_succeeds_and_returns_workspace_uri() {
     let root = unique_temp_dir("fathom-shell-echo");
-    std::fs::create_dir_all(&root).expect("create temp root");
+    std::fs::create_dir_all(root.join("sub")).expect("create temp root");
 
     let args = json!({
         "command": "printf 'hello'",
+        "path": "workspace://backend/sub",
     });
     let outcome = execute_action(
         "run",
         args.to_string().as_str(),
-        &json!({ "base_path": root.display().to_string() }),
+        &workspaces_map("backend", root.clone()),
         20_000,
     )
     .await
     .expect("shell__run should dispatch");
-    assert!(outcome.outcome.is_ok());
-    let payload = outcome_payload(&outcome);
-    assert_eq!(payload["data"]["stdout"], json!("hello"));
-    assert_eq!(payload["data"]["exit_code"], json!(0));
-    assert_eq!(payload["data"]["timed_out"], json!(false));
+    let output = expect_success_output(&outcome);
+    assert!(output.contains("cwd: workspace://backend/sub | exit_code: 0"));
+    assert!(output.contains("[stdout]\nhello"));
 
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn shell_run_non_zero_exit_fails() {
+async fn shell_run_non_zero_exit_fails_with_output() {
     let root = unique_temp_dir("fathom-shell-nonzero");
     std::fs::create_dir_all(&root).expect("create temp root");
 
     let args = json!({
         "command": "echo 'nope' 1>&2; exit 7",
+        "path": "workspace://backend",
     });
     let outcome = execute_action(
         "run",
         args.to_string().as_str(),
-        &json!({ "base_path": root.display().to_string() }),
+        &workspaces_map("backend", root.clone()),
         20_000,
     )
     .await
     .expect("shell__run should dispatch");
-    assert!(outcome.outcome.is_err());
-    let payload = outcome_payload(&outcome);
-    assert_eq!(payload["error"]["code"], json!("execution_failed"));
-    assert_eq!(payload["data"]["exit_code"], json!(7));
+    match outcome.outcome {
+        Err(ActionError::RuntimeError(err)) => {
+            assert_eq!(err.code, "execution_failed");
+            let out = err.output.expect("failure should preserve output");
+            assert!(out.contains("exit_code: 7"));
+            assert!(out.contains("[stderr]\nnope"));
+        }
+        other => panic!("expected RuntimeError, got {other:?}"),
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn shell_run_timeout_fails() {
+async fn shell_run_timeout_fails_and_zero_disables_timeout() {
     let root = unique_temp_dir("fathom-shell-timeout");
     std::fs::create_dir_all(&root).expect("create temp root");
 
     let args = json!({
         "command": "sleep 1",
+        "path": "workspace://backend",
+        "timeout_ms": 15,
     });
     let outcome = execute_action(
         "run",
         args.to_string().as_str(),
-        &json!({ "base_path": root.display().to_string() }),
-        10,
+        &workspaces_map("backend", root.clone()),
+        20_000,
     )
     .await
     .expect("shell__run should dispatch");
-    assert!(outcome.outcome.is_err());
-    let payload = outcome_payload(&outcome);
-    assert_eq!(payload["error"]["code"], json!("timeout"));
-    assert_eq!(payload["data"]["timed_out"], json!(true));
+    match outcome.outcome {
+        Err(ActionError::RuntimeError(err)) => {
+            assert_eq!(err.code, "timeout");
+            assert!(
+                err.output
+                    .unwrap_or_default()
+                    .contains("exit_code: timeout")
+            );
+        }
+        other => panic!("expected RuntimeError timeout, got {other:?}"),
+    }
+
+    // timeout_ms: 0 runs past default 5ms timeout cleanly!
+    let unlimited_args = json!({
+        "command": "sleep 0.05; echo done",
+        "path": "workspace://backend",
+        "timeout_ms": 0,
+    });
+    let unlimited_outcome = execute_action(
+        "run",
+        unlimited_args.to_string().as_str(),
+        &workspaces_map("backend", root.clone()),
+        5,
+    )
+    .await
+    .expect("shell__run unlimited should dispatch");
+    assert!(expect_success_output(&unlimited_outcome).contains("done"));
 
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn shell_run_rejects_escape_path() {
-    let root = unique_temp_dir("fathom-shell-escape");
+async fn shell_run_rejects_escape_absolute_bare_and_unattached_paths() {
+    let root = unique_temp_dir("fathom-shell-reject");
     std::fs::create_dir_all(&root).expect("create temp root");
+    let workspaces = workspaces_map("backend", root.clone());
 
-    let args = json!({
-        "command": "pwd",
-        "path": "../../",
-    });
-    let outcome = execute_action(
-        "run",
-        args.to_string().as_str(),
-        &json!({ "base_path": root.display().to_string() }),
-        20_000,
-    )
-    .await
-    .expect("shell__run should dispatch");
-    assert!(outcome.outcome.is_err());
-    let payload = outcome_payload(&outcome);
-    let code = payload["error"]["code"].as_str().unwrap_or_default();
-    assert!(!code.is_empty());
+    for bad_path in [
+        "workspace://backend/../../",
+        "/tmp",
+        ".",
+        "workspace://unknown",
+    ] {
+        let args = json!({
+            "command": "pwd",
+            "path": bad_path,
+        });
+        let outcome = execute_action("run", args.to_string().as_str(), &workspaces, 20_000)
+            .await
+            .expect("shell__run should dispatch");
+        assert!(
+            matches!(outcome.outcome, Err(ActionError::InputError(_))),
+            "path `{bad_path}` must fail with InputError"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -125,6 +160,7 @@ async fn shell_run_applies_env_overrides() {
 
     let args = json!({
         "command": "printf '%s' \"$FATHOM_TEST_VAR\"",
+        "path": "workspace://backend",
         "env": {
             "FATHOM_TEST_VAR": "value-from-env"
         }
@@ -132,43 +168,36 @@ async fn shell_run_applies_env_overrides() {
     let outcome = execute_action(
         "run",
         args.to_string().as_str(),
-        &json!({ "base_path": root.display().to_string() }),
+        &workspaces_map("backend", root.clone()),
         20_000,
     )
     .await
     .expect("shell__run should dispatch");
-    assert!(outcome.outcome.is_ok());
-    let payload = outcome_payload(&outcome);
-    assert_eq!(payload["data"]["stdout"], json!("value-from-env"));
+    assert!(expect_success_output(&outcome).contains("value-from-env"));
 
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn shell_run_truncates_large_stdout() {
+async fn shell_run_truncates_huge_stdout() {
     let root = unique_temp_dir("fathom-shell-truncate");
     std::fs::create_dir_all(&root).expect("create temp root");
 
     let args = json!({
-        "command": "i=0; while [ $i -lt 70000 ]; do printf a; i=$((i+1)); done",
+        "command": "dd if=/dev/zero bs=1024 count=270 2>/dev/null | tr '\\0' 'a'",
+        "path": "workspace://backend",
     });
     let outcome = execute_action(
         "run",
         args.to_string().as_str(),
-        &json!({ "base_path": root.display().to_string() }),
+        &workspaces_map("backend", root.clone()),
         20_000,
     )
     .await
     .expect("shell__run should dispatch");
-    assert!(outcome.outcome.is_ok());
-    let payload = outcome_payload(&outcome);
-    let stdout = payload["data"]["stdout"].as_str().unwrap_or_default();
-    let truncated = payload["data"]["stdout_truncated_bytes"]
-        .as_u64()
-        .unwrap_or_default();
-    assert!(!stdout.is_empty());
-    assert!(truncated > 0);
+    let output = expect_success_output(&outcome);
+    assert!(output.contains("stdout truncated at capture limit"));
 
     let _ = std::fs::remove_dir_all(&root);
 }

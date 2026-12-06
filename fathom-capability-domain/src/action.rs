@@ -10,9 +10,3 @@ pub struct CapabilityActionDefinition {
     pub description: &'static str,
     pub input_schema: Value,
 }
-
-#[derive(Debug, Clone)]
-pub struct CapabilityActionSubmission {
-    pub action_key: CapabilityActionKey,
-    pub args: Value,
-}

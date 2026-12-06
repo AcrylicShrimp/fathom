@@ -1,95 +1,89 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use fathom_protocol::{format_workspace_uri, parse_workspace_uri};
 
 use super::error::ShellError;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedPath {
+    pub(crate) alias: String,
     pub(crate) rel_path: PathBuf,
-    normalized_path: String,
+    normalized_uri: String,
 }
 
 impl ParsedPath {
-    pub(crate) fn normalized_path(&self) -> &str {
-        &self.normalized_path
+    pub(crate) fn normalized_uri(&self) -> &str {
+        &self.normalized_uri
     }
 }
 
-pub(crate) fn parse_path(path: &str) -> Result<ParsedPath, ShellError> {
-    let value = path.trim();
-    if value.is_empty() {
-        return Err(ShellError::invalid_path(
-            "path must be a non-empty relative filesystem path",
-        ));
+pub(crate) fn parse_path(raw: &str) -> Result<ParsedPath, ShellError> {
+    let uri = parse_workspace_uri(raw).map_err(ShellError::invalid_path)?;
+    let mut rel_path = PathBuf::new();
+    if uri.subpath == "." {
+        rel_path.push(".");
+    } else {
+        for segment in uri.subpath.split('/') {
+            rel_path.push(segment);
+        }
     }
-    if value.contains("://") {
-        return Err(ShellError::invalid_path(
-            "path must be a relative filesystem path without URI scheme",
-        ));
-    }
-
-    let (rel_path, normalized_path) = normalize_relative(value)?;
+    let normalized_uri = format_workspace_uri(&uri.alias, &uri.subpath);
     Ok(ParsedPath {
+        alias: uri.alias,
         rel_path,
-        normalized_path,
+        normalized_uri,
     })
 }
 
 pub(crate) fn resolve_target_dir(
-    capability_domain_state: &Value,
-    rel_path: &Path,
+    workspaces: &BTreeMap<String, PathBuf>,
+    parsed: &ParsedPath,
 ) -> Result<(PathBuf, PathBuf), ShellError> {
-    let base_path = resolve_base_path(capability_domain_state)?;
-    let target = base_path.join(rel_path);
+    let base_path = resolve_workspace_root(workspaces, &parsed.alias)?;
+    let target = base_path.join(&parsed.rel_path);
     ensure_path_stays_within_base(&base_path, &target)?;
 
     let metadata = fs::metadata(&target).map_err(map_io_error)?;
     if !metadata.is_dir() {
         return Err(ShellError::not_directory(format!(
             "path `{}` is not a directory",
-            target.display()
+            parsed.normalized_uri()
         )));
     }
 
-    Ok((base_path, target))
-}
-
-fn resolve_base_path(capability_domain_state: &Value) -> Result<PathBuf, ShellError> {
-    let raw_base = capability_domain_state
-        .as_object()
-        .and_then(|state| state.get("base_path"))
-        .and_then(Value::as_str)
-        .unwrap_or(".");
-    let raw_base = raw_base.trim();
-    if raw_base.is_empty() {
-        return Err(ShellError::invalid_path(
-            "shell capability-domain base_path must be a non-empty string",
+    let canonical_target = fs::canonicalize(&target).map_err(map_io_error)?;
+    if !canonical_target.starts_with(&base_path) {
+        return Err(ShellError::permission_denied(
+            "path escapes attached workspace root",
         ));
     }
 
-    let base_path = PathBuf::from(raw_base);
-    let base_path = if base_path.is_absolute() {
-        base_path
-    } else {
-        std::env::current_dir()
-            .map_err(|error| {
-                ShellError::io_error(format!("failed to resolve current dir: {error}"))
-            })?
-            .join(base_path)
+    Ok((base_path, canonical_target))
+}
+
+fn resolve_workspace_root(
+    workspaces: &BTreeMap<String, PathBuf>,
+    alias: &str,
+) -> Result<PathBuf, ShellError> {
+    let Some(root_path) = workspaces.get(alias) else {
+        let attached: Vec<&str> = workspaces.keys().map(String::as_str).collect();
+        return Err(ShellError::workspace_not_attached(format!(
+            "workspace alias `{alias}` is not attached to this room; attached aliases: {attached:?}"
+        )));
     };
 
-    let canonical_base = fs::canonicalize(&base_path).map_err(|error| {
+    let canonical_base = fs::canonicalize(root_path).map_err(|error| {
         ShellError::invalid_path(format!(
-            "shell base path `{}` cannot be resolved: {error}",
-            base_path.display()
+            "workspace `{alias}` root `{}` cannot be resolved: {error}",
+            root_path.display()
         ))
     })?;
     let metadata = fs::metadata(&canonical_base).map_err(map_io_error)?;
     if !metadata.is_dir() {
         return Err(ShellError::invalid_path(format!(
-            "shell base path `{}` is not a directory",
+            "workspace `{alias}` root `{}` is not a directory",
             canonical_base.display()
         )));
     }
@@ -102,7 +96,7 @@ fn ensure_path_stays_within_base(base_path: &Path, target: &Path) -> Result<(), 
     while !probe.exists() {
         if !probe.pop() {
             return Err(ShellError::permission_denied(
-                "unable to resolve path within shell base path",
+                "unable to resolve path within workspace root",
             ));
         }
     }
@@ -111,53 +105,11 @@ fn ensure_path_stays_within_base(base_path: &Path, target: &Path) -> Result<(), 
     let canonical_probe = fs::canonicalize(&probe).map_err(map_io_error)?;
     if !canonical_probe.starts_with(&canonical_base) {
         return Err(ShellError::permission_denied(
-            "path escapes configured shell base path",
+            "path escapes attached workspace root",
         ));
     }
 
     Ok(())
-}
-
-fn normalize_relative(raw: &str) -> Result<(PathBuf, String), ShellError> {
-    if raw.starts_with('/') || raw.starts_with('\\') || Path::new(raw).is_absolute() {
-        return Err(ShellError::invalid_path(
-            "path must be relative to the shell base path",
-        ));
-    }
-
-    let mut segments: Vec<String> = Vec::new();
-    for component in Path::new(raw).components() {
-        match component {
-            Component::CurDir => {}
-            Component::Normal(segment) => {
-                segments.push(segment.to_string_lossy().to_string());
-            }
-            Component::ParentDir => {
-                if segments.pop().is_none() {
-                    return Err(ShellError::permission_denied(
-                        "path escapes shell base path",
-                    ));
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(ShellError::invalid_path(
-                    "path must be relative to the shell base path",
-                ));
-            }
-        }
-    }
-
-    let mut rel_path = PathBuf::new();
-    for segment in &segments {
-        rel_path.push(segment);
-    }
-
-    if rel_path.as_os_str().is_empty() {
-        return Ok((PathBuf::from("."), ".".to_string()));
-    }
-
-    let normalized_path = segments.join("/");
-    Ok((rel_path, normalized_path))
 }
 
 fn map_io_error(error: std::io::Error) -> ShellError {

@@ -7,7 +7,7 @@ pub(crate) fn definition() -> CapabilityActionDefinition {
     CapabilityActionDefinition {
         key: FS_READ_ACTION_KEY,
         action_name: "read",
-        description: "Read UTF-8 text from a relative file path under the current base path. Supports line-windowed reads for large files.",
+        description: "Read UTF-8 text from a file at a workspace URI (`workspace://<alias>/<subpath>`). Supports line-windowed reads for large files.",
         input_schema: json!({
             "type": "object",
             "properties": {

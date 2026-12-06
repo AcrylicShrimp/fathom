@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 
-use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::{CapabilityActionDefinition, CapabilityActionResult, CapabilityActionSubmission};
+use crate::{CapabilityActionDefinition, CapabilityActionKey, CapabilityActionResult};
 
 #[derive(Debug, Clone)]
 pub struct CapabilityDomainSpec {
@@ -13,38 +15,25 @@ pub struct CapabilityDomainSpec {
     pub schema_version: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CapabilityDomainRecipe {
-    pub title: String,
-    pub steps: Vec<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityDomainContext {
+    pub room_id: String,
+    pub actor_id: String,
+    /// Lowercase-normalized workspace alias -> configured root path on disk.
+    pub workspaces: BTreeMap<String, PathBuf>,
 }
 
-#[derive(Debug, Clone)]
-pub struct CapabilityDomainSessionContext {
-    pub session_id: String,
-}
+pub type ActionFuture<'a> = Pin<Box<dyn Future<Output = CapabilityActionResult> + Send + 'a>>;
 
-pub type DomainInstanceFuture<'a> =
-    Pin<Box<dyn Future<Output = Vec<CapabilityActionResult>> + Send + 'a>>;
-
-pub trait DomainFactory: Send + Sync + 'static {
+pub trait CapabilityDomain: Send + Sync + 'static {
     fn spec(&self) -> CapabilityDomainSpec;
-
-    fn recipes(&self) -> Vec<CapabilityDomainRecipe> {
-        Vec::new()
-    }
 
     fn actions(&self) -> Vec<CapabilityActionDefinition>;
 
-    fn create_instance(
-        &self,
-        session_context: CapabilityDomainSessionContext,
-    ) -> Box<dyn DomainInstance>;
-}
-
-pub trait DomainInstance: Send {
-    fn execute_actions<'a>(
-        &'a mut self,
-        submissions: Vec<CapabilityActionSubmission>,
-    ) -> DomainInstanceFuture<'a>;
+    fn execute<'a>(
+        &'a self,
+        context: CapabilityDomainContext,
+        action_key: CapabilityActionKey,
+        args: Value,
+    ) -> ActionFuture<'a>;
 }

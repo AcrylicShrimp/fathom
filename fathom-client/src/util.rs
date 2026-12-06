@@ -1,6 +1,99 @@
-pub(crate) fn now_unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_else(|_| std::time::Duration::from_secs(0))
-        .as_millis() as i64
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fathom_protocol::{MessageId, RoomEvent, RoomEventKind};
+
+pub(crate) fn new_message_id() -> MessageId {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    MessageId::new(format!("msg_{nanos}"))
+}
+
+pub(crate) fn format_event_line(event: &RoomEvent) -> String {
+    let summary = match &event.kind {
+        RoomEventKind::ParticipantAdded { target_actor_id } => {
+            format!("participant_added target={target_actor_id}")
+        }
+        RoomEventKind::ParticipantRemoved { target_actor_id } => {
+            format!("participant_removed target={target_actor_id}")
+        }
+        RoomEventKind::WorkspaceAttached {
+            workspace_id,
+            alias,
+        } => format!("workspace_attached alias={alias} workspace_id={workspace_id}"),
+        RoomEventKind::WorkspaceDetached {
+            workspace_id,
+            alias,
+        } => format!("workspace_detached alias={alias} workspace_id={workspace_id}"),
+        RoomEventKind::RoomMetadataUpdated { title } => format!("room_updated title={title:?}"),
+        RoomEventKind::MessagePosted {
+            message_id,
+            content,
+            ..
+        } => format!("message id={message_id} content={content}"),
+        RoomEventKind::ExecutionStarted {
+            execution_id,
+            agent_id,
+            action_id,
+            ..
+        } => format!("execution_started id={execution_id} agent={agent_id} action={action_id}"),
+        RoomEventKind::ExecutionUpdated {
+            execution_id,
+            status,
+            summary,
+        } => format!(
+            "execution_updated id={execution_id} status={} summary={summary}",
+            status.as_str()
+        ),
+        RoomEventKind::ExecutionFinished {
+            execution_id,
+            status,
+            summary,
+        } => format!(
+            "execution_finished id={execution_id} status={} summary={summary}",
+            status.as_str()
+        ),
+        RoomEventKind::ExecutionCanceled {
+            execution_id,
+            canceled_by,
+        } => format!("execution_canceled id={execution_id} by={canceled_by}"),
+        RoomEventKind::ScheduleCreated { schedule_id } => {
+            format!("schedule_created id={schedule_id}")
+        }
+        RoomEventKind::ScheduleUpdated { schedule_id } => {
+            format!("schedule_updated id={schedule_id}")
+        }
+        RoomEventKind::ScheduleDeleted { schedule_id } => {
+            format!("schedule_deleted id={schedule_id}")
+        }
+        RoomEventKind::ConfigRollback {
+            rolled_back_gen_id,
+            restored_gen_id,
+            reason,
+            ..
+        } => format!(
+            "config_rollback from_gen={rolled_back_gen_id} to_gen={restored_gen_id} reason={reason}"
+        ),
+        RoomEventKind::AgentCompacted {
+            agent_id,
+            compacted_through_seq,
+            dropped_entries,
+            summary_chars,
+            trigger,
+            fallback_drop,
+        } => {
+            let mode = if *fallback_drop {
+                "fallback_drop"
+            } else {
+                "summary"
+            };
+            format!(
+                "agent_compacted agent={agent_id} through_seq={compacted_through_seq} dropped={dropped_entries} summary_chars={summary_chars} trigger={} mode={mode}",
+                trigger.as_str()
+            )
+        }
+    };
+
+    format!("#{} [{}] {}", event.seq, event.actor_id, summary)
 }

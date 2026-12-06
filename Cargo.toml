@@ -19,7 +19,10 @@ version = "0.1.0"
 
 [workspace.dependencies]
 anyhow = "1"
+arc-swap = "1"
+axum = { version = "0.8", features = ["ws"] }
 chrono = "0.4"
+chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 fathom-capability-domain = { path = "fathom-capability-domain" }
@@ -30,16 +33,17 @@ fathom-capability-domain-shell = { path = "envs/fathom-capability-domain-shell" 
 fathom-protocol = { path = "fathom-protocol" }
 futures-util = "0.3"
 glob = "0.3"
-prost = "0.14"
 ratatui = "0.30"
 regex = "1"
 reqwest = { version = "0.13", features = ["json", "rustls", "stream"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tonic = { version = "0.14", features = ["transport"] }
-tonic-prost = "0.14"
-tonic-prost-build = "0.14"
+tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }

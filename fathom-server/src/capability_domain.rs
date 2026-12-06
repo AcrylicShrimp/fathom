@@ -1,19 +1,8 @@
-mod actor;
-mod bootstrap;
-mod registry;
-mod system;
+pub mod registry;
+pub mod system;
 
-pub(crate) use actor::{
-    CapabilityDomainActionExecution, CapabilityDomainActionSubmission, CapabilityDomainActorHandle,
-    CapabilityDomainCommittedAction, CapabilityDomainCommittedExecution,
-    spawn_capability_domain_actor,
+pub use registry::{
+    ACTION_BACKGROUND_KEY, CapabilityDomainRegistry, DomainSummary, ROOM_COMPACT_TOOL_NAME,
+    ROOM_PASS_TOOL_NAME, ROOM_POST_MESSAGE_TOOL_NAME, ResolvedAction,
 };
-pub(crate) use bootstrap::build_capability_domain_registry;
-#[cfg(test)]
-pub(crate) use bootstrap::build_default_capability_domain_registry;
-pub(crate) use registry::{CapabilityDomainRegistry, ResolvedAction};
-#[cfg(test)]
-pub(crate) use system::UnavailableSystemInspectionService;
-pub(crate) use system::{
-    SystemDomainFactory, SystemInspectionError, SystemInspectionFuture, SystemInspectionService,
-};
+pub use system::{SYSTEM_CAPABILITY_DOMAIN_ID, SystemDomain};

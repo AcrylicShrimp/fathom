@@ -1,9 +1,10 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use fathom_protocol::format_workspace_uri;
 use glob::Pattern;
 use regex::RegexBuilder;
-use serde_json::{Value, json};
 
 use super::super::error::FsError;
 use super::super::path::{ParsedPath, resolve_target_path};
@@ -14,8 +15,8 @@ pub(crate) fn search(
     path: &ParsedPath,
     pattern: &str,
     options: SearchOptions,
-    capability_domain_state: &Value,
-) -> Result<Value, FsError> {
+    workspaces: &BTreeMap<String, PathBuf>,
+) -> Result<String, FsError> {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return Err(FsError::invalid_args(
@@ -29,13 +30,13 @@ pub(crate) fn search(
         .map_err(|error| FsError::invalid_args(format!("invalid regex pattern: {error}")))?;
     let include_patterns = compile_include_patterns(&options.include)?;
 
-    let (base_path, target) = resolve_target_path(capability_domain_state, &path.rel_path)?;
+    let (base_path, target) = resolve_target_path(workspaces, path)?;
     let metadata = fs::metadata(&target).map_err(map_io_error)?;
     let target_is_dir = metadata.is_dir();
     if !target_is_dir && !metadata.is_file() {
         return Err(FsError::not_file(format!(
             "`{}` is not a file",
-            path.normalized_path()
+            path.normalized_uri()
         )));
     }
 
@@ -52,7 +53,7 @@ pub(crate) fn search(
     for candidate in candidates {
         let rel_base = candidate
             .strip_prefix(&base_path)
-            .map_err(|_| FsError::permission_denied("path escaped filesystem base path"))?;
+            .map_err(|_| FsError::permission_denied("path escaped workspace root"))?;
         let rel_base_string = path_for_output(rel_base);
         if !include_patterns.is_empty()
             && !include_patterns
@@ -62,15 +63,15 @@ pub(crate) fn search(
             continue;
         }
 
-        let text = read_utf8_file(&candidate, &rel_base_string)?;
+        let uri = format_workspace_uri(&path.alias, &rel_base_string);
+        let text = read_utf8_file(&candidate, &uri)?;
         for (line_index, line) in text.lines().enumerate() {
             for mat in regex.find_iter(line) {
-                matches.push(json!({
-                    "path": rel_base_string.clone(),
-                    "line": line_index + 1,
-                    "column": mat.start() + 1,
-                    "preview": line,
-                }));
+                matches.push(format!(
+                    "{uri}:{}:{}: {line}",
+                    line_index + 1,
+                    mat.start() + 1
+                ));
                 if matches.len() >= options.max_results {
                     truncated = true;
                     break;
@@ -85,10 +86,20 @@ pub(crate) fn search(
         }
     }
 
-    Ok(json!({
-        "matches": matches,
-        "truncated": truncated,
-    }))
+    let mut out = format!(
+        "path: {} | pattern: {pattern} | matches: {} | truncated: {truncated}",
+        path.normalized_uri(),
+        matches.len()
+    );
+    if matches.is_empty() {
+        out.push_str("\n(no matches)");
+        return Ok(out);
+    }
+    for line in matches {
+        out.push('\n');
+        out.push_str(&line);
+    }
+    Ok(out)
 }
 
 fn compile_include_patterns(raw_patterns: &[String]) -> Result<Vec<Pattern>, FsError> {

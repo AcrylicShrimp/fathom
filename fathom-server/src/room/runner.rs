@@ -1,0 +1,1078 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use chrono::DateTime;
+use fathom_capability_domain::{ActionError, CapabilityActionResult, CapabilityDomainContext};
+use fathom_protocol::{
+    ActorId, CompactionTrigger, ExecutionId, ExecutionMode, ExecutionStatus, ManagedAgent,
+    MessageId, ModelProfile, RoomEventKind, RoomId, Schedule, ScheduleRunOutcome,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
+use tokio::time::Instant;
+
+use crate::agent::compaction::{
+    CompactionBudget, build_fallback_drop_summary, summarize_compaction_plan,
+};
+use crate::agent::prompt::PromptEpoch;
+use crate::agent::responses::OpenResponsesClient;
+use crate::capability_domain::{
+    ACTION_BACKGROUND_KEY, CapabilityDomainRegistry, ROOM_COMPACT_TOOL_NAME, ROOM_PASS_TOOL_NAME,
+    ROOM_POST_MESSAGE_TOOL_NAME,
+};
+use crate::control::ControlPlane;
+use crate::scheduler::ScheduledTurnOutcome;
+use crate::util::new_id;
+
+use super::runtime::RoomRuntimeConfig;
+
+const MAX_SEMANTIC_RETRIES_PER_TURN: usize = 2;
+
+#[derive(Clone)]
+pub(super) struct RunnerHandle {
+    tx: mpsc::UnboundedSender<RunnerCommand>,
+    cancel_map: Arc<Mutex<BTreeMap<ExecutionId, AbortHandle>>>,
+}
+
+impl RunnerHandle {
+    pub(super) fn send(&self, cmd: RunnerCommand) {
+        let _ = self.tx.send(cmd);
+    }
+
+    pub(super) fn cancel_execution(&self, execution_id: ExecutionId) {
+        let handle = self
+            .cancel_map
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&execution_id));
+        if let Some(abort_handle) = handle {
+            abort_handle.abort();
+        }
+    }
+}
+
+pub(super) enum RunnerCommand {
+    Wake {
+        target_seq: u64,
+    },
+    ScheduledTurn {
+        schedule: Box<Schedule>,
+        fired_at_ms: i64,
+        reply_tx: oneshot::Sender<ScheduledTurnOutcome>,
+    },
+    Compact {
+        trigger: CompactionTrigger,
+        focus: Option<String>,
+    },
+    Shutdown,
+}
+
+type PendingScheduledTurn = (Box<Schedule>, i64, oneshot::Sender<ScheduledTurnOutcome>);
+
+fn apply_runner_command(
+    cmd: RunnerCommand,
+    pending_wake_seq: &mut u64,
+    pending_compact: &mut Option<(CompactionTrigger, Option<String>)>,
+    pending_schedules: &mut VecDeque<PendingScheduledTurn>,
+) -> bool {
+    match cmd {
+        RunnerCommand::Wake { target_seq } => {
+            *pending_wake_seq = (*pending_wake_seq).max(target_seq);
+            true
+        }
+        RunnerCommand::ScheduledTurn {
+            schedule,
+            fired_at_ms,
+            reply_tx,
+        } => {
+            pending_schedules.push_back((schedule, fired_at_ms, reply_tx));
+            true
+        }
+        RunnerCommand::Compact { trigger, focus } => {
+            *pending_compact = Some((trigger, focus));
+            true
+        }
+        RunnerCommand::Shutdown => false,
+    }
+}
+
+struct TurnSummary {
+    last_seen_seq: u64,
+    posted_messages: usize,
+    executions_started: usize,
+    called_pass: bool,
+    failure_detail: Option<String>,
+    skipped_detail: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_runner(
+    room_id: RoomId,
+    actor_id: ActorId,
+    initial_last_seq: u64,
+    initial_wake: bool,
+    control: ControlPlane,
+    registry: CapabilityDomainRegistry,
+    responses: OpenResponsesClient,
+    config: RoomRuntimeConfig,
+) -> RunnerHandle {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let cancel_map = Arc::new(Mutex::new(BTreeMap::new()));
+    let cancel_map_for_task = cancel_map.clone();
+
+    tokio::spawn(async move {
+        let mut runner = ManagedAgentRunner {
+            room_id,
+            actor_id,
+            control,
+            registry,
+            responses,
+            config,
+            epoch: None,
+            cancel_map: cancel_map_for_task,
+        };
+        runner.run(rx, initial_last_seq, initial_wake).await;
+    });
+
+    RunnerHandle { tx, cancel_map }
+}
+
+struct ManagedAgentRunner {
+    room_id: RoomId,
+    actor_id: ActorId,
+    control: ControlPlane,
+    registry: CapabilityDomainRegistry,
+    responses: OpenResponsesClient,
+    config: RoomRuntimeConfig,
+    epoch: Option<PromptEpoch>,
+    cancel_map: Arc<Mutex<BTreeMap<ExecutionId, AbortHandle>>>,
+}
+
+impl ManagedAgentRunner {
+    async fn run(
+        &mut self,
+        mut rx: mpsc::UnboundedReceiver<RunnerCommand>,
+        initial_last_seq: u64,
+        initial_wake: bool,
+    ) {
+        let mut last_processed_seq = if initial_wake {
+            initial_last_seq.saturating_sub(1)
+        } else {
+            initial_last_seq
+        };
+        let mut pending_wake_seq = initial_last_seq;
+        let mut pending_compact: Option<(CompactionTrigger, Option<String>)> = None;
+        let mut pending_schedules: VecDeque<PendingScheduledTurn> = VecDeque::new();
+
+        loop {
+            if let Some((trigger, focus)) = pending_compact.take() {
+                self.run_external_compaction(trigger, focus).await;
+                continue;
+            }
+
+            if pending_wake_seq <= last_processed_seq && pending_schedules.is_empty() {
+                match rx.recv().await {
+                    Some(cmd) => {
+                        if !apply_runner_command(
+                            cmd,
+                            &mut pending_wake_seq,
+                            &mut pending_compact,
+                            &mut pending_schedules,
+                        ) {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+                continue;
+            }
+
+            while let Ok(cmd) = rx.try_recv() {
+                if !apply_runner_command(
+                    cmd,
+                    &mut pending_wake_seq,
+                    &mut pending_compact,
+                    &mut pending_schedules,
+                ) {
+                    self.abort_all_executions();
+                    return;
+                }
+            }
+
+            if pending_compact.is_some() {
+                continue;
+            }
+
+            if pending_wake_seq > last_processed_seq {
+                let summary = self.run_turn(None).await;
+                last_processed_seq = last_processed_seq
+                    .max(summary.last_seen_seq)
+                    .max(pending_wake_seq);
+            } else if let Some((schedule, fired_at_ms, reply_tx)) = pending_schedules.pop_front() {
+                let (last_seen_seq, outcome) =
+                    self.run_scheduled_turn(&schedule, fired_at_ms).await;
+                last_processed_seq = last_processed_seq.max(last_seen_seq);
+                let _ = reply_tx.send(outcome);
+            } else {
+                continue;
+            }
+
+            while let Ok(cmd) = rx.try_recv() {
+                if !apply_runner_command(
+                    cmd,
+                    &mut pending_wake_seq,
+                    &mut pending_compact,
+                    &mut pending_schedules,
+                ) {
+                    self.abort_all_executions();
+                    return;
+                }
+            }
+
+            if pending_wake_seq <= last_processed_seq
+                && pending_schedules.is_empty()
+                && pending_compact.is_none()
+            {
+                self.maybe_run_soft_idle_compaction().await;
+            }
+        }
+
+        self.abort_all_executions();
+    }
+
+    async fn run_scheduled_turn(
+        &mut self,
+        schedule: &Schedule,
+        fired_at_ms: i64,
+    ) -> (u64, ScheduledTurnOutcome) {
+        let scheduled_prompt = format_scheduled_trigger_prompt(schedule, fired_at_ms);
+        let summary = self.run_turn(Some(&scheduled_prompt)).await;
+        let outcome = if let Some(detail) = summary.skipped_detail {
+            ScheduledTurnOutcome {
+                outcome: ScheduleRunOutcome::Skipped,
+                detail,
+            }
+        } else if let Some(detail) = summary.failure_detail {
+            ScheduledTurnOutcome {
+                outcome: ScheduleRunOutcome::Failed,
+                detail,
+            }
+        } else if summary.posted_messages > 0 {
+            ScheduledTurnOutcome {
+                outcome: ScheduleRunOutcome::Responded,
+                detail: format!("posted {} message(s)", summary.posted_messages),
+            }
+        } else if summary.called_pass {
+            ScheduledTurnOutcome {
+                outcome: ScheduleRunOutcome::Passed,
+                detail: if summary.executions_started > 0 {
+                    format!(
+                        "checked via {} execution(s) and called room__pass",
+                        summary.executions_started
+                    )
+                } else {
+                    "called room__pass".to_string()
+                },
+            }
+        } else if summary.executions_started > 0 {
+            ScheduledTurnOutcome {
+                outcome: ScheduleRunOutcome::Responded,
+                detail: format!("executed {} domain action(s)", summary.executions_started),
+            }
+        } else {
+            ScheduledTurnOutcome {
+                outcome: ScheduleRunOutcome::Passed,
+                detail: "completed with no room message".to_string(),
+            }
+        };
+        (summary.last_seen_seq, outcome)
+    }
+
+    async fn run_turn(&mut self, scheduled_prompt: Option<&str>) -> TurnSummary {
+        let mut semantic_retries = 0usize;
+        let mut overflow_retried = false;
+        let mut self_compacts_this_turn = 0usize;
+        let mut transient_notes: Vec<String> = Vec::new();
+        let mut summary = TurnSummary {
+            last_seen_seq: self.epoch.as_ref().map_or(0, |e| e.last_seen_seq),
+            posted_messages: 0,
+            executions_started: 0,
+            called_pass: false,
+            failure_detail: None,
+            skipped_detail: None,
+        };
+
+        loop {
+            let snapshot = self.control.snapshot();
+            let Some(actor) = snapshot.payload.actors.get(&self.actor_id) else {
+                summary.skipped_detail =
+                    Some(format!("target actor `{}` not found", self.actor_id));
+                break;
+            };
+            if actor.disabled {
+                summary.skipped_detail =
+                    Some(format!("target actor `{}` is disabled", self.actor_id));
+                break;
+            }
+            let Some(managed_agent) = snapshot.payload.managed_agents.get(&self.actor_id) else {
+                summary.skipped_detail = Some(format!(
+                    "target actor `{}` is not a managed agent",
+                    self.actor_id
+                ));
+                break;
+            };
+            let profile_id = managed_agent
+                .model_profile_id
+                .as_deref()
+                .unwrap_or(&snapshot.payload.global.default_model_profile_id);
+            let Some(model_profile) = snapshot
+                .payload
+                .global
+                .model_profiles
+                .get(profile_id)
+                .cloned()
+            else {
+                let detail = format!("missing model profile `{profile_id}`");
+                self.control
+                    .record_turn_failure_friction(&self.room_id, &self.actor_id, &detail);
+                summary.failure_detail = Some(detail);
+                break;
+            };
+
+            if let Err(err) = self.sync_epoch() {
+                tracing::warn!(
+                    room_id = %self.room_id,
+                    actor_id = %self.actor_id,
+                    error = %err,
+                    "failed to synchronize PromptEpoch"
+                );
+                let detail = format!("prompt sync error: {err}");
+                self.control
+                    .record_turn_failure_friction(&self.room_id, &self.actor_id, &detail);
+                summary.failure_detail = Some(detail);
+                break;
+            }
+
+            if self
+                .epoch
+                .as_ref()
+                .expect("epoch initialized above")
+                .should_hard_compact(&model_profile)
+            {
+                let _ = self
+                    .execute_compaction(&model_profile, CompactionTrigger::HardBudget, None)
+                    .await;
+            }
+
+            let epoch_ref = self.epoch.as_ref().expect("epoch initialized above");
+            let rendered_bytes = epoch_ref.rendered_bytes();
+            let prompt_items = epoch_ref.render_items(scheduled_prompt, &transient_notes);
+            let tools = self
+                .registry
+                .tool_definitions_for_domains(&managed_agent.capability_domains);
+
+            let outcome = match self
+                .responses
+                .invoke(&model_profile, &prompt_items, &tools)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) if err.context_overflow && !overflow_retried => {
+                    overflow_retried = true;
+                    let _ = self.sync_epoch();
+                    if self
+                        .execute_compaction(&model_profile, CompactionTrigger::Overflow, None)
+                        .await
+                    {
+                        continue;
+                    }
+                    tracing::warn!(
+                        room_id = %self.room_id,
+                        actor_id = %self.actor_id,
+                        error = %err,
+                        "managed agent context overflow recovery failed"
+                    );
+                    self.control.record_turn_failure_friction(
+                        &self.room_id,
+                        &self.actor_id,
+                        &err.message,
+                    );
+                    summary.failure_detail = Some(err.message);
+                    break;
+                }
+                Err(err) if err.semantic && semantic_retries < MAX_SEMANTIC_RETRIES_PER_TURN => {
+                    semantic_retries += 1;
+                    transient_notes.push(format!("Previous response error: {}", err.message));
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        room_id = %self.room_id,
+                        actor_id = %self.actor_id,
+                        error = %err,
+                        "managed agent model invocation failed"
+                    );
+                    self.control.record_turn_failure_friction(
+                        &self.room_id,
+                        &self.actor_id,
+                        &err.message,
+                    );
+                    summary.failure_detail = Some(err.message);
+                    break;
+                }
+            };
+
+            if let Some(usage) = &outcome.usage
+                && usage.input_tokens > 0
+                && let Some(epoch) = self.epoch.as_mut()
+            {
+                epoch.record_usage(rendered_bytes, usage.input_tokens);
+            }
+
+            let tool_names: Vec<&str> = outcome
+                .invocations
+                .iter()
+                .map(|inv| inv.action_id.as_str())
+                .collect();
+            tracing::info!(
+                room_id = %self.room_id,
+                actor_id = %self.actor_id,
+                invocations = outcome.invocations.len(),
+                tools = %tool_names.join(","),
+                input_tokens = outcome.usage.as_ref().map_or(0, |u| u.input_tokens),
+                cached_input_tokens = outcome.usage.as_ref().map_or(0, |u| u.cached_input_tokens),
+                output_tokens = outcome.usage.as_ref().map_or(0, |u| u.output_tokens),
+                reasoning_tokens = outcome.usage.as_ref().map_or(0, |u| u.reasoning_tokens),
+                "managed agent response received"
+            );
+
+            transient_notes.clear();
+
+            if outcome.invocations.is_empty() {
+                let text_preview = outcome
+                    .assistant_outputs
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let detail = if text_preview.is_empty() {
+                    "Model returned empty output without any tool calls. You MUST invoke a tool every turn (`room__post_message`, domain action, `room__pass`, or `room__compact`).".to_string()
+                } else {
+                    "Plain-text response without tool calls is rejected. Never emit room text directly; invoke `room__post_message` to speak, a domain/system tool to act, or `room__pass` to stay silent.".to_string()
+                };
+                if semantic_retries < MAX_SEMANTIC_RETRIES_PER_TURN {
+                    semantic_retries += 1;
+                    transient_notes.push(detail);
+                    continue;
+                }
+                tracing::warn!(
+                    room_id = %self.room_id,
+                    actor_id = %self.actor_id,
+                    detail = %detail,
+                    "managed agent exhausted strict tool-only semantic retries"
+                );
+                self.control
+                    .record_turn_failure_friction(&self.room_id, &self.actor_id, &detail);
+                summary.failure_detail = Some(detail);
+                break;
+            }
+
+            let workspaces: BTreeMap<String, PathBuf> = self
+                .control
+                .list_room_workspace_roots(&self.room_id)
+                .map(|roots| {
+                    roots
+                        .into_iter()
+                        .map(|(alias, (_ws_id, path))| (alias, path))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut called_pass = false;
+            let mut posted_message = false;
+            let mut rejected_any = false;
+            let mut started_background = false;
+            let mut self_compact_request: Option<Option<String>> = None;
+            let mut foreground_settled = 0usize;
+            let mut foreground_pending: Vec<(
+                ExecutionId,
+                oneshot::Receiver<CapabilityActionResult>,
+            )> = Vec::new();
+            let mut post_requests: Vec<PostMessageArgs> = Vec::new();
+            let mut validation_errors: Vec<String> = Vec::new();
+
+            for inv in outcome.invocations {
+                if inv.action_id == ROOM_PASS_TOOL_NAME {
+                    called_pass = true;
+                    summary.called_pass = true;
+                    continue;
+                }
+                if inv.action_id == ROOM_COMPACT_TOOL_NAME {
+                    match parse_compact_args(&inv.args_json) {
+                        Ok(focus) => {
+                            if self_compact_request.is_none() {
+                                self_compact_request = Some(focus);
+                            }
+                        }
+                        Err(reason) => validation_errors.push(reason),
+                    }
+                    continue;
+                }
+                if inv.action_id == ROOM_POST_MESSAGE_TOOL_NAME {
+                    match parse_post_message_args(&inv.args_json) {
+                        Ok(req) => post_requests.push(req),
+                        Err(reason) => validation_errors.push(reason),
+                    }
+                    continue;
+                }
+
+                match parse_action_submission_args(&inv.args_json) {
+                    Ok((background_requested, sanitized_args)) => {
+                        let mode = if background_requested {
+                            ExecutionMode::Detach
+                        } else {
+                            ExecutionMode::Await
+                        };
+                        let Some(resolved) = self.registry.resolve_action(&inv.action_id) else {
+                            rejected_any = true;
+                            let _ = self
+                                .control
+                                .reject_execution(
+                                    &self.room_id,
+                                    &self.actor_id,
+                                    &self.actor_id,
+                                    &inv.action_id,
+                                    &inv.args_json,
+                                    mode,
+                                    &format!("unknown capability action `{}`", inv.action_id),
+                                )
+                                .await;
+                            continue;
+                        };
+                        if !managed_agent
+                            .capability_domains
+                            .contains(&resolved.capability_domain_id)
+                        {
+                            rejected_any = true;
+                            let _ = self
+                                .control
+                                .reject_execution(
+                                    &self.room_id,
+                                    &self.actor_id,
+                                    &self.actor_id,
+                                    &inv.action_id,
+                                    &inv.args_json,
+                                    mode,
+                                    &format!(
+                                        "capability domain `{}` is not assigned to `{}`",
+                                        resolved.capability_domain_id, self.actor_id
+                                    ),
+                                )
+                                .await;
+                            continue;
+                        }
+
+                        let Ok(exec) = self
+                            .control
+                            .start_execution(
+                                &self.room_id,
+                                &self.actor_id,
+                                &self.actor_id,
+                                &inv.action_id,
+                                &inv.args_json,
+                                mode,
+                            )
+                            .await
+                        else {
+                            rejected_any = true;
+                            continue;
+                        };
+                        summary.executions_started += 1;
+
+                        let (reply_tx, reply_rx) = oneshot::channel();
+                        let ctx = CapabilityDomainContext {
+                            room_id: self.room_id.to_string(),
+                            actor_id: self.actor_id.to_string(),
+                            workspaces: workspaces.clone(),
+                        };
+                        let domain = resolved.domain;
+                        let action_key = resolved.action_key;
+                        let join_handle = tokio::spawn(async move {
+                            let result = domain.execute(ctx, action_key, sanitized_args).await;
+                            let _ = reply_tx.send(result);
+                        });
+                        if let Ok(mut lock) = self.cancel_map.lock() {
+                            lock.insert(exec.id.clone(), join_handle.abort_handle());
+                        }
+
+                        if background_requested {
+                            started_background = true;
+                            let _ = self
+                                .control
+                                .update_execution(
+                                    &exec.id,
+                                    ExecutionStatus::Running,
+                                    "running in background",
+                                )
+                                .await;
+                            spawn_background_settlement(
+                                exec.id,
+                                reply_rx,
+                                self.control.clone(),
+                                self.cancel_map.clone(),
+                            );
+                        } else {
+                            foreground_pending.push((exec.id, reply_rx));
+                        }
+                    }
+                    Err(reason) => {
+                        rejected_any = true;
+                        let _ = self
+                            .control
+                            .reject_execution(
+                                &self.room_id,
+                                &self.actor_id,
+                                &self.actor_id,
+                                &inv.action_id,
+                                &inv.args_json,
+                                ExecutionMode::Await,
+                                &reason,
+                            )
+                            .await;
+                    }
+                }
+            }
+
+            if !foreground_pending.is_empty() {
+                let deadline = Instant::now() + self.config.foreground_wait_budget;
+                for (exec_id, mut reply_rx) in foreground_pending {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let wait_res = if remaining.is_zero() {
+                        match reply_rx.try_recv() {
+                            Ok(res) => Ok(Ok(res)),
+                            Err(oneshot::error::TryRecvError::Closed) => Ok(Err(())),
+                            Err(oneshot::error::TryRecvError::Empty) => Err(()),
+                        }
+                    } else {
+                        match tokio::time::timeout(remaining, &mut reply_rx).await {
+                            Ok(Ok(res)) => Ok(Ok(res)),
+                            Ok(Err(_closed)) => Ok(Err(())),
+                            Err(_elapsed) => Err(()),
+                        }
+                    };
+
+                    match wait_res {
+                        Ok(Ok(action_result)) => {
+                            if let Ok(mut lock) = self.cancel_map.lock() {
+                                lock.remove(&exec_id);
+                            }
+                            let (status, message, payload) =
+                                serialize_action_result(&action_result);
+                            let _ = self
+                                .control
+                                .finish_execution(&exec_id, status, &message, payload.as_deref())
+                                .await;
+                            foreground_settled += 1;
+                        }
+                        Ok(Err(())) => {
+                            if let Ok(mut lock) = self.cancel_map.lock() {
+                                lock.remove(&exec_id);
+                            }
+                            foreground_settled += 1;
+                        }
+                        Err(()) => {
+                            started_background = true;
+                            let _ = self
+                                .control
+                                .update_execution(
+                                    &exec_id,
+                                    ExecutionStatus::Running,
+                                    "foreground wait budget elapsed; continuing in background",
+                                )
+                                .await;
+                            spawn_background_settlement(
+                                exec_id,
+                                reply_rx,
+                                self.control.clone(),
+                                self.cancel_map.clone(),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Publish any `room__post_message` calls.
+            if !post_requests.is_empty() {
+                let valid_events: Vec<RoomEventKind> = post_requests
+                    .into_iter()
+                    .map(|req| RoomEventKind::MessagePosted {
+                        message_id: MessageId::new(new_id("msg")),
+                        content: req.content,
+                        in_reply_to: req.in_reply_to,
+                    })
+                    .collect();
+                if !valid_events.is_empty() {
+                    let count = valid_events.len();
+                    if self
+                        .control
+                        .append_room_events(&self.actor_id, &self.room_id, valid_events)
+                        .await
+                        .is_ok()
+                    {
+                        posted_message = true;
+                        summary.posted_messages += count;
+                    }
+                }
+            }
+
+            if !validation_errors.is_empty() {
+                if semantic_retries < MAX_SEMANTIC_RETRIES_PER_TURN {
+                    semantic_retries += 1;
+                    transient_notes.extend(validation_errors);
+                    continue;
+                }
+                let detail = validation_errors.join("; ");
+                self.control
+                    .record_turn_failure_friction(&self.room_id, &self.actor_id, &detail);
+                if !posted_message && foreground_settled == 0 && !started_background && !called_pass
+                {
+                    summary.failure_detail = Some(detail);
+                    break;
+                }
+            }
+
+            let mut self_compacted = false;
+            if let Some(focus) = self_compact_request {
+                if self_compacts_this_turn == 0 {
+                    let _ = self.sync_epoch();
+                    self_compacted = self
+                        .execute_compaction(
+                            &model_profile,
+                            CompactionTrigger::SelfRequested,
+                            focus.as_deref(),
+                        )
+                        .await;
+                    self_compacts_this_turn += 1;
+                } else {
+                    transient_notes.push(
+                        "room__compact already executed in this turn; proceed with your refreshed context or call room__post_message / room__pass.".to_string(),
+                    );
+                }
+            }
+
+            let needs_next_step = foreground_settled > 0
+                || rejected_any
+                || (started_background && !posted_message && !called_pass)
+                || (self_compacted && !posted_message && !called_pass);
+            if needs_next_step {
+                let _ = self.sync_epoch();
+                continue;
+            }
+
+            break;
+        }
+
+        summary.last_seen_seq = self.epoch.as_ref().map_or(0, |e| e.last_seen_seq);
+        summary
+    }
+
+    fn active_agent_and_profile(&self) -> Option<(ManagedAgent, ModelProfile)> {
+        let snapshot = self.control.snapshot();
+        let actor = snapshot.payload.actors.get(&self.actor_id)?;
+        if actor.disabled {
+            return None;
+        }
+        let managed_agent = snapshot.payload.managed_agents.get(&self.actor_id)?.clone();
+        let profile_id = managed_agent
+            .model_profile_id
+            .as_deref()
+            .unwrap_or(&snapshot.payload.global.default_model_profile_id);
+        let profile = snapshot
+            .payload
+            .global
+            .model_profiles
+            .get(profile_id)?
+            .clone();
+        Some((managed_agent, profile))
+    }
+
+    async fn run_external_compaction(&mut self, trigger: CompactionTrigger, focus: Option<String>) {
+        let Some((_managed_agent, model_profile)) = self.active_agent_and_profile() else {
+            return;
+        };
+        if let Err(err) = self.sync_epoch() {
+            tracing::warn!(
+                room_id = %self.room_id,
+                actor_id = %self.actor_id,
+                error = %err,
+                "failed to synchronize PromptEpoch before compaction"
+            );
+            return;
+        }
+        let _ = self
+            .execute_compaction(&model_profile, trigger, focus.as_deref())
+            .await;
+    }
+
+    async fn maybe_run_soft_idle_compaction(&mut self) {
+        let Some((_managed_agent, model_profile)) = self.active_agent_and_profile() else {
+            return;
+        };
+        if self.sync_epoch().is_err() {
+            return;
+        }
+        if self
+            .epoch
+            .as_ref()
+            .is_some_and(|epoch| epoch.should_soft_compact(&model_profile))
+        {
+            let _ = self
+                .execute_compaction(&model_profile, CompactionTrigger::SoftIdle, None)
+                .await;
+        }
+    }
+
+    async fn execute_compaction(
+        &mut self,
+        profile: &ModelProfile,
+        trigger: CompactionTrigger,
+        focus: Option<&str>,
+    ) -> bool {
+        let Some(plan) = self
+            .epoch
+            .as_ref()
+            .and_then(|epoch| epoch.prepare_compaction_plan(profile, trigger))
+        else {
+            return false;
+        };
+
+        let budget = CompactionBudget::from_profile(profile);
+        let (summary_text, fallback_drop) = match summarize_compaction_plan(
+            &self.responses,
+            profile,
+            &self.actor_id,
+            &self.room_id,
+            &plan,
+            &budget,
+            focus,
+        )
+        .await
+        {
+            Ok(summary) => (summary, false),
+            Err(err) => {
+                tracing::warn!(
+                    room_id = %self.room_id,
+                    actor_id = %self.actor_id,
+                    trigger = trigger.as_str(),
+                    error = %err,
+                    "prompt compaction summarization failed"
+                );
+                self.control.record_compaction_failure_friction(
+                    &self.room_id,
+                    &self.actor_id,
+                    trigger,
+                    &err.message,
+                );
+                if matches!(
+                    trigger,
+                    CompactionTrigger::HardBudget | CompactionTrigger::Overflow
+                ) {
+                    (build_fallback_drop_summary(&plan), true)
+                } else {
+                    return false;
+                }
+            }
+        };
+
+        let Some(epoch) = self.epoch.as_mut() else {
+            return false;
+        };
+        let checkpoint = match epoch.apply_compaction(
+            &self.control,
+            &self.registry,
+            &plan,
+            summary_text,
+            trigger,
+            fallback_drop,
+        ) {
+            Ok(cp) => cp,
+            Err(err) => {
+                tracing::warn!(
+                    room_id = %self.room_id,
+                    actor_id = %self.actor_id,
+                    trigger = trigger.as_str(),
+                    error = %err,
+                    "failed to apply compaction checkpoint"
+                );
+                return false;
+            }
+        };
+
+        if let Err(err) = self
+            .control
+            .record_compaction_and_emit_event(&checkpoint)
+            .await
+        {
+            tracing::warn!(
+                room_id = %self.room_id,
+                actor_id = %self.actor_id,
+                trigger = trigger.as_str(),
+                error = %err,
+                "failed to persist compaction checkpoint"
+            );
+            return false;
+        }
+
+        tracing::info!(
+            room_id = %self.room_id,
+            actor_id = %self.actor_id,
+            trigger = trigger.as_str(),
+            compacted_through_seq = checkpoint.compacted_through_seq,
+            dropped_entries = checkpoint.dropped_entries,
+            fallback_drop = checkpoint.fallback_drop,
+            "compacted managed agent prompt epoch"
+        );
+        true
+    }
+
+    fn sync_epoch(&mut self) -> Result<(), crate::error::AppError> {
+        match self.epoch.as_mut() {
+            None => {
+                let epoch = PromptEpoch::initialize(
+                    &self.control,
+                    &self.registry,
+                    &self.room_id,
+                    &self.actor_id,
+                )?;
+                self.epoch = Some(epoch);
+            }
+            Some(epoch) => {
+                let _ = epoch.sync_epoch(&self.control, &self.registry)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn abort_all_executions(&mut self) {
+        if let Ok(mut lock) = self.cancel_map.lock() {
+            let handles = std::mem::take(&mut *lock);
+            for handle in handles.into_values() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+fn format_scheduled_trigger_prompt(schedule: &Schedule, fired_at_ms: i64) -> String {
+    let fired_at_utc = DateTime::from_timestamp_millis(fired_at_ms)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(|| fired_at_ms.to_string());
+    format!(
+        "## Scheduled Trigger\n\
+         schedule_id: {}\n\
+         fired_at_utc: {}\n\
+         spec: {}:{} (timezone={})\n\n\
+         Instruction:\n\
+         {}\n\n\
+         Execute this scheduled check cleanly. Use `room__post_message` or domain tools if action or reporting is warranted, or call `room__pass` if nothing needs attention (passing keeps the room transcript and prompt cache untouched).",
+        schedule.id,
+        fired_at_utc,
+        schedule.spec_kind.as_str(),
+        schedule.spec_expr,
+        schedule.timezone,
+        schedule.instruction,
+    )
+}
+
+fn spawn_background_settlement(
+    execution_id: ExecutionId,
+    reply_rx: oneshot::Receiver<CapabilityActionResult>,
+    control: ControlPlane,
+    cancel_map: Arc<Mutex<BTreeMap<ExecutionId, AbortHandle>>>,
+) {
+    tokio::spawn(async move {
+        if let Ok(action_result) = reply_rx.await {
+            let (status, message, payload) = serialize_action_result(&action_result);
+            let _ = control
+                .finish_execution(&execution_id, status, &message, payload.as_deref())
+                .await;
+        }
+        if let Ok(mut lock) = cancel_map.lock() {
+            lock.remove(&execution_id);
+        }
+    });
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactArgs {
+    #[serde(default)]
+    focus: Option<String>,
+}
+
+fn parse_compact_args(args_json: &str) -> Result<Option<String>, String> {
+    let trimmed = args_json.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: CompactArgs = serde_json::from_str(trimmed)
+        .map_err(|err| format!("invalid arguments for `room__compact`: {err}"))?;
+    Ok(parsed
+        .focus
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostMessageArgs {
+    content: String,
+    #[serde(default)]
+    in_reply_to: Option<MessageId>,
+}
+
+fn parse_post_message_args(args_json: &str) -> Result<PostMessageArgs, String> {
+    let parsed: PostMessageArgs = serde_json::from_str(args_json)
+        .map_err(|err| format!("invalid arguments for `room__post_message`: {err}"))?;
+    if parsed.content.trim().is_empty() {
+        return Err("`room__post_message.content` must not be empty".to_string());
+    }
+    Ok(parsed)
+}
+
+fn parse_action_submission_args(args_json: &str) -> Result<(bool, Value), String> {
+    let mut value: Value = serde_json::from_str(args_json)
+        .map_err(|err| format!("invalid action JSON arguments: {err}"))?;
+    let Some(obj) = value.as_object_mut() else {
+        return Err("action arguments must be a JSON object".to_string());
+    };
+    let background = match obj.remove(ACTION_BACKGROUND_KEY) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => b,
+        Some(_) => {
+            return Err("optional `background` argument must be a boolean".to_string());
+        }
+    };
+    Ok((background, value))
+}
+
+fn serialize_action_result(
+    result: &CapabilityActionResult,
+) -> (ExecutionStatus, String, Option<String>) {
+    match &result.outcome {
+        Ok(success) => (
+            ExecutionStatus::Succeeded,
+            "ok".to_string(),
+            Some(success.output.clone()),
+        ),
+        Err(ActionError::InputError(err)) | Err(ActionError::RuntimeError(err)) => (
+            ExecutionStatus::Failed,
+            format!("{}: {}", err.code, err.message),
+            err.output.clone(),
+        ),
+    }
+}

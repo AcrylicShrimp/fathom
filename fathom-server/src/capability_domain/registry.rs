@@ -1,27 +1,46 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use serde::Serialize;
+use fathom_capability_domain::{
+    CapabilityActionDefinition, CapabilityActionKey, CapabilityDomain, canonical_action_id,
+    parse_action_id,
+};
+use fathom_capability_domain_brave_search::BraveSearchDomain;
+use fathom_capability_domain_fs::FilesystemDomain;
+use fathom_capability_domain_jina::JinaDomain;
+use fathom_capability_domain_shell::ShellDomain;
 use serde_json::{Map, Value, json};
 
-use fathom_capability_domain::{
-    CapabilityActionDefinition, CapabilityActionKey, CapabilityDomainRecipe, DomainFactory,
-    canonical_action_id, parse_action_id,
-};
+use crate::control::ControlPlane;
+
+use super::system::SystemDomain;
+
+pub const ACTION_BACKGROUND_KEY: &str = "background";
+pub const ROOM_COMPACT_TOOL_NAME: &str = "room__compact";
+pub const ROOM_PASS_TOOL_NAME: &str = "room__pass";
+pub const ROOM_POST_MESSAGE_TOOL_NAME: &str = "room__post_message";
 
 #[derive(Clone)]
-pub(crate) struct ResolvedAction {
-    pub(crate) capability_domain_id: String,
-    pub(crate) action_key: CapabilityActionKey,
+pub struct ResolvedAction {
+    pub capability_domain_id: String,
+    pub domain: Arc<dyn CapabilityDomain>,
+    pub action_key: CapabilityActionKey,
+}
+
+#[derive(Debug, Clone)]
+pub struct DomainSummary {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
 }
 
 #[derive(Clone)]
-pub(crate) struct CapabilityDomainRegistry {
-    inner: Arc<CapabilityDomainRegistryInner>,
+pub struct CapabilityDomainRegistry {
+    inner: Arc<RegistryInner>,
 }
 
-struct CapabilityDomainRegistryInner {
-    domain_factories: BTreeMap<&'static str, Arc<dyn DomainFactory>>,
+struct RegistryInner {
+    domains: BTreeMap<&'static str, Arc<dyn CapabilityDomain>>,
     actions: BTreeMap<String, RegisteredAction>,
 }
 
@@ -31,354 +50,213 @@ struct RegisteredAction {
     definition: CapabilityActionDefinition,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct ActivatedCapabilityDomainSummary {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) recipes: Vec<CapabilityDomainRecipe>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct CapabilityDomainActionSummary {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) input_schema: Value,
-}
-
 impl CapabilityDomainRegistry {
-    pub(crate) fn from_domain_factories(domain_factories: Vec<Arc<dyn DomainFactory>>) -> Self {
-        let mut domain_factory_map: BTreeMap<&'static str, Arc<dyn DomainFactory>> =
-            BTreeMap::new();
-        for domain_factory in domain_factories {
-            register_domain_factory(&mut domain_factory_map, domain_factory);
+    pub fn build_default_registry(control: ControlPlane) -> Self {
+        Self::from_domains(vec![
+            Arc::new(FilesystemDomain::new()),
+            Arc::new(ShellDomain::new()),
+            Arc::new(SystemDomain::new(control)),
+            Arc::new(BraveSearchDomain::new()),
+            Arc::new(JinaDomain::new()),
+        ])
+    }
+
+    pub fn from_domains(domains: Vec<Arc<dyn CapabilityDomain>>) -> Self {
+        let mut domain_map: BTreeMap<&'static str, Arc<dyn CapabilityDomain>> = BTreeMap::new();
+        for domain in domains {
+            let id = domain.spec().id;
+            let prev = domain_map.insert(id, domain);
+            assert!(prev.is_none(), "duplicate domain registration `{id}`");
         }
 
         let mut actions = BTreeMap::new();
-        for domain_factory in domain_factory_map.values() {
-            let spec = domain_factory.spec();
-            for definition in domain_factory.actions() {
-                let canonical_action_id = canonical_action_id(spec.id, definition.action_name);
-                let old = actions.insert(
-                    canonical_action_id.clone(),
+        for domain in domain_map.values() {
+            let spec = domain.spec();
+            for definition in domain.actions() {
+                let canonical = canonical_action_id(spec.id, definition.action_name);
+                let prev = actions.insert(
+                    canonical.clone(),
                     RegisteredAction {
-                        canonical_action_id,
+                        canonical_action_id: canonical,
                         capability_domain_id: spec.id,
                         definition,
                     },
                 );
                 assert!(
-                    old.is_none(),
-                    "duplicate action registration for `{}`",
+                    prev.is_none(),
+                    "duplicate canonical action registration `{}`",
                     spec.id
                 );
             }
         }
 
         Self {
-            inner: Arc::new(CapabilityDomainRegistryInner {
-                domain_factories: domain_factory_map,
+            inner: Arc::new(RegistryInner {
+                domains: domain_map,
                 actions,
             }),
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn openai_action_definitions(&self) -> Vec<Value> {
-        let domain_ids = self
-            .inner
-            .domain_factories
-            .keys()
-            .map(|id| (*id).to_string())
-            .collect::<BTreeSet<_>>();
-        self.openai_action_definitions_for_capability_domains(&domain_ids)
-    }
-
-    pub(crate) fn openai_action_definitions_for_capability_domains(
-        &self,
-        capability_domain_ids: &BTreeSet<String>,
-    ) -> Vec<Value> {
-        self.inner
-            .actions
-            .values()
-            .filter(|entry| capability_domain_ids.contains(entry.capability_domain_id))
-            .map(|entry| {
-                json!({
-                    "type": "function",
-                    "name": entry.canonical_action_id,
-                    "description": entry.definition.description,
-                    "parameters": with_runtime_action_schema(entry.definition.input_schema.clone()),
-                })
-            })
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn known_action_ids(&self) -> Vec<String> {
-        self.inner.actions.keys().cloned().collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn activated_capability_domain_summaries(
-        &self,
-        capability_domain_ids: &[String],
-    ) -> Vec<ActivatedCapabilityDomainSummary> {
-        capability_domain_ids
-            .iter()
-            .filter_map(|capability_domain_id| {
-                self.lookup_capability_domain_summary(capability_domain_id)
-            })
-            .collect()
-    }
-
-    pub(crate) fn capability_domain_summary(
-        &self,
-        capability_domain_id: &str,
-    ) -> Option<ActivatedCapabilityDomainSummary> {
-        self.lookup_capability_domain_summary(capability_domain_id)
-    }
-
-    pub(crate) fn capability_domain_action_summaries(
-        &self,
-        capability_domain_id: &str,
-    ) -> Option<Vec<CapabilityDomainActionSummary>> {
-        self.lookup_capability_domain_action_summaries(capability_domain_id)
-    }
-
-    pub(crate) fn canonicalize_action_id(action_id: &str) -> Option<String> {
-        let (capability_domain_id, action_name) = parse_action_id(action_id)?;
-        Some(canonical_action_id(&capability_domain_id, &action_name))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn validate(&self, action_id: &str, args: &Value) -> Result<String, String> {
-        let domain_ids = self
-            .inner
-            .domain_factories
-            .keys()
-            .map(|id| (*id).to_string())
-            .collect::<BTreeSet<_>>();
-        self.validate_in_capability_domains(action_id, args, &domain_ids)
-    }
-
-    pub(crate) fn validate_in_capability_domains(
-        &self,
-        action_id: &str,
-        args: &Value,
-        capability_domain_ids: &BTreeSet<String>,
-    ) -> Result<String, String> {
-        let canonical_action_id = Self::canonicalize_action_id(action_id)
-            .ok_or_else(|| format!("unknown action `{action_id}`"))?;
-        let Some(entry) = self.inner.actions.get(&canonical_action_id) else {
-            return Err(format!("unknown action `{action_id}`"));
-        };
-        if !capability_domain_ids.contains(entry.capability_domain_id) {
-            return Err(format!(
-                "action `{canonical_action_id}` is not available in this session"
-            ));
-        }
-        if !args.is_object() {
-            return Err("action arguments must be a JSON object".to_string());
-        }
-        Ok(canonical_action_id)
-    }
-
-    pub(crate) fn resolve(&self, action_id: &str) -> Option<ResolvedAction> {
-        let canonical_action_id = Self::canonicalize_action_id(action_id)?;
-        self.resolve_by_canonical_id(&canonical_action_id)
-    }
-
-    pub(crate) fn installed_capability_domain_ids(&self) -> Vec<String> {
-        self.inner
-            .domain_factories
-            .keys()
-            .map(|id| (*id).to_string())
-            .collect()
-    }
-
-    pub(crate) fn domain_factory(
-        &self,
-        capability_domain_id: &str,
-    ) -> Option<Arc<dyn DomainFactory>> {
-        self.inner
-            .domain_factories
-            .get(capability_domain_id)
-            .cloned()
-    }
-
-    fn resolve_by_canonical_id(&self, canonical_action_id: &str) -> Option<ResolvedAction> {
-        let entry = self.inner.actions.get(canonical_action_id)?;
+    pub fn resolve_action(&self, action_id: &str) -> Option<ResolvedAction> {
+        let (domain_id, action_name) = parse_action_id(action_id)?;
+        let canonical = canonical_action_id(&domain_id, &action_name);
+        let entry = self.inner.actions.get(&canonical)?;
+        let domain = self.inner.domains.get(entry.capability_domain_id)?.clone();
         Some(ResolvedAction {
             capability_domain_id: entry.capability_domain_id.to_string(),
+            domain,
             action_key: entry.definition.key,
         })
     }
 
-    fn lookup_capability_domain_summary(
-        &self,
-        capability_domain_id: &str,
-    ) -> Option<ActivatedCapabilityDomainSummary> {
-        let domain_factory = self.inner.domain_factories.get(capability_domain_id)?;
-        let spec = domain_factory.spec();
-        Some(ActivatedCapabilityDomainSummary {
-            id: spec.id.to_string(),
-            name: spec.name.to_string(),
-            description: spec.description.to_string(),
-            recipes: domain_factory.recipes(),
-        })
+    pub fn tool_definitions_for_domains(&self, domain_ids: &BTreeSet<String>) -> Vec<Value> {
+        let mut tools = builtin_room_tools();
+        for entry in self.inner.actions.values() {
+            if domain_ids.contains(entry.capability_domain_id) {
+                tools.push(json!({
+                    "type": "function",
+                    "name": entry.canonical_action_id,
+                    "description": entry.definition.description,
+                    "parameters": with_background_hint(entry.definition.input_schema.clone()),
+                }));
+            }
+        }
+        tools
     }
 
-    fn lookup_capability_domain_action_summaries(
-        &self,
-        capability_domain_id: &str,
-    ) -> Option<Vec<CapabilityDomainActionSummary>> {
-        if !self
-            .inner
-            .domain_factories
-            .contains_key(capability_domain_id)
-        {
-            return None;
-        }
-
-        Some(
-            self.inner
-                .actions
-                .values()
-                .filter(|entry| entry.capability_domain_id == capability_domain_id)
-                .map(|entry| CapabilityDomainActionSummary {
-                    id: entry.canonical_action_id.clone(),
-                    name: entry.definition.action_name.to_string(),
-                    description: entry.definition.description.to_string(),
-                    input_schema: entry.definition.input_schema.clone(),
+    pub fn domain_summaries(&self, domain_ids: &BTreeSet<String>) -> Vec<DomainSummary> {
+        domain_ids
+            .iter()
+            .filter_map(|domain_id| {
+                let spec = self.inner.domains.get(domain_id.as_str())?.spec();
+                Some(DomainSummary {
+                    id: spec.id,
+                    name: spec.name,
+                    description: spec.description,
                 })
-                .collect(),
-        )
+            })
+            .collect()
     }
 }
 
-const ACTION_BACKGROUND_KEY: &str = "background";
+fn builtin_room_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "name": ROOM_COMPACT_TOOL_NAME,
+            "description": "Compact your older room working history into a rolling summary checkpoint and refresh your baseline context.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "focus": {
+                        "type": "string",
+                        "description": "Optional brief hint on what decisions, artifacts, or open threads to emphasize in the summary."
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": ROOM_PASS_TOOL_NAME,
+            "description": "Explicitly decline to speak or act on this turn without posting a room message.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional brief internal note explaining why no reply is needed."
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": ROOM_POST_MESSAGE_TOOL_NAME,
+            "description": "Post a message to the room group chat. Mention specific peers naturally with `@actor_id` in `content` when addressing or handing off to them.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "Message text to post to the room."
+                    },
+                    "in_reply_to": {
+                        "type": "string",
+                        "description": "Optional message_id this message replies to."
+                    }
+                },
+                "required": ["content"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
 
-fn with_runtime_action_schema(input_schema: Value) -> Value {
+fn with_background_hint(input_schema: Value) -> Value {
     let Value::Object(mut schema) = input_schema else {
         return input_schema;
     };
-    ensure_schema_object_properties(&mut schema);
-    Value::Object(schema)
-}
-
-fn ensure_schema_object_properties(schema: &mut Map<String, Value>) {
-    let properties_entry = schema
+    let props_val = schema
         .entry("properties".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
-    let Value::Object(properties) = properties_entry else {
-        return;
-    };
-    properties
-        .entry(ACTION_BACKGROUND_KEY.to_string())
-        .or_insert_with(|| {
-            json!({
-                "type": "boolean",
-                "description": "Optional Core scheduling hint. Omit this field or use `false` unless the execution should begin in background."
-            })
-        });
-}
-
-fn register_domain_factory(
-    domain_factories: &mut BTreeMap<&'static str, Arc<dyn DomainFactory>>,
-    domain_factory: Arc<dyn DomainFactory>,
-) {
-    let id = domain_factory.spec().id;
-    let old = domain_factories.insert(id, domain_factory);
-    assert!(
-        old.is_none(),
-        "duplicate domain factory registration for `{id}`"
-    );
+    if let Value::Object(props) = props_val {
+        props
+            .entry(ACTION_BACKGROUND_KEY.to_string())
+            .or_insert_with(|| {
+                json!({
+                    "type": "boolean",
+                    "description": "Optional scheduling hint. Set true to run asynchronously in the background without blocking the current turn."
+                })
+            });
+    }
+    Value::Object(schema)
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::env;
+    use tempfile::tempdir;
 
-    use serde_json::json;
-
-    use super::CapabilityDomainRegistry;
-    use crate::capability_domain::build_default_capability_domain_registry;
-
-    fn test_registry() -> CapabilityDomainRegistry {
-        build_default_capability_domain_registry(
-            &env::current_dir().expect("current directory for registry"),
-        )
-    }
+    use super::{
+        CapabilityDomainRegistry, ROOM_COMPACT_TOOL_NAME, ROOM_PASS_TOOL_NAME,
+        ROOM_POST_MESSAGE_TOOL_NAME,
+    };
+    use crate::control::ControlPlane;
 
     #[test]
-    fn known_actions_align_with_openai_definitions() {
-        let registry = test_registry();
-        let names = registry.known_action_ids();
-        let definitions = registry.openai_action_definitions();
+    fn registry_emits_deterministic_sorted_tools() {
+        let dir = tempdir().expect("tempdir");
+        let (control, _) =
+            ControlPlane::open(&dir.path().join("fathom.db"), "127.0.0.1:0").expect("open control");
+        let registry = CapabilityDomainRegistry::build_default_registry(control);
 
-        assert_eq!(definitions.len(), names.len());
-    }
-
-    #[test]
-    fn validate_accepts_object_args_for_known_action() {
-        let registry = test_registry();
-        let valid = registry.validate("filesystem__read", &json!({"path":"notes.txt"}));
-        assert!(valid.is_ok());
-    }
-
-    #[test]
-    fn openai_definitions_include_background_flag() {
-        let registry = test_registry();
-        let definition = registry
-            .openai_action_definitions()
-            .into_iter()
-            .find(|definition| definition["name"] == json!("shell__run"))
-            .expect("shell__run definition");
-
-        assert_eq!(
-            definition["parameters"]["properties"]["background"]["type"],
-            json!("boolean")
-        );
-    }
-
-    #[test]
-    fn activated_capability_domain_summaries_include_name_and_description() {
-        let registry = test_registry();
-        let summaries = registry.activated_capability_domain_summaries(&[
+        let tools = registry.tool_definitions_for_domains(&BTreeSet::from([
+            "shell".to_string(),
             "filesystem".to_string(),
             "system".to_string(),
-        ]);
-        assert!(
-            summaries
-                .iter()
-                .any(|summary| summary.id == "filesystem" && !summary.description.is_empty())
-        );
-        assert!(
-            summaries
-                .iter()
-                .any(|summary| summary.id == "system" && !summary.description.is_empty())
-        );
-    }
+        ]));
+        let names = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>();
 
-    #[test]
-    fn validate_in_capability_domains_rejects_action_outside_allowed_session_set() {
-        let registry = test_registry();
-        let allowed = BTreeSet::from(["filesystem".to_string()]);
+        assert_eq!(names[0], ROOM_COMPACT_TOOL_NAME);
+        assert_eq!(names[1], ROOM_PASS_TOOL_NAME);
+        assert_eq!(names[2], ROOM_POST_MESSAGE_TOOL_NAME);
+        assert!(names.contains(&"filesystem__read"));
+        assert!(names.contains(&"shell__run"));
+        assert!(names.contains(&"system__get_execution"));
+        assert!(!names.contains(&"brave_search__web_search"));
 
-        let error = registry
-            .validate_in_capability_domains("shell__run", &json!({"command":"pwd"}), &allowed)
-            .expect_err("shell action should not validate outside allowed domains");
-        assert!(error.contains("not available in this session"));
-    }
-
-    #[test]
-    fn resolve_returns_registered_action_metadata() {
-        let registry = test_registry();
-        let action_ids = registry.known_action_ids();
-        for action_id in action_ids {
-            registry.resolve(&action_id).expect("action must resolve");
-        }
+        // Domain tools after built-ins must stay strictly sorted.
+        let domain_names = &names[3..];
+        let mut sorted = domain_names.to_vec();
+        sorted.sort();
+        assert_eq!(domain_names, sorted.as_slice());
     }
 }

@@ -6,7 +6,8 @@ mod replace;
 mod search;
 mod write;
 
-use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use super::ReplaceMode;
 use super::error::FsError;
@@ -41,33 +42,27 @@ pub(crate) struct SearchOptions {
 pub(crate) fn list(
     path: &ParsedPath,
     options: ListOptions,
-    capability_domain_state: &Value,
-) -> Result<Value, FsError> {
-    list::list(path, options, capability_domain_state)
+    workspaces: &BTreeMap<String, PathBuf>,
+) -> Result<String, FsError> {
+    list::list(path, options, workspaces)
 }
 
 pub(crate) fn read(
     path: &ParsedPath,
     options: ReadOptions,
-    capability_domain_state: &Value,
-) -> Result<Value, FsError> {
-    read::read(path, options, capability_domain_state)
+    workspaces: &BTreeMap<String, PathBuf>,
+) -> Result<String, FsError> {
+    read::read(path, options, workspaces)
 }
 
 pub(crate) fn write(
     path: &ParsedPath,
     content: &str,
-    allow_override: bool,
+    overwrite: bool,
     create_parents: bool,
-    capability_domain_state: &Value,
-) -> Result<Value, FsError> {
-    write::write(
-        path,
-        content,
-        allow_override,
-        create_parents,
-        capability_domain_state,
-    )
+    workspaces: &BTreeMap<String, PathBuf>,
+) -> Result<String, FsError> {
+    write::write(path, content, overwrite, create_parents, workspaces)
 }
 
 pub(crate) fn replace(
@@ -76,32 +71,25 @@ pub(crate) fn replace(
     new: &str,
     mode: ReplaceMode,
     expected_replacements: Option<usize>,
-    capability_domain_state: &Value,
-) -> Result<Value, FsError> {
-    replace::replace(
-        path,
-        old,
-        new,
-        mode,
-        expected_replacements,
-        capability_domain_state,
-    )
+    workspaces: &BTreeMap<String, PathBuf>,
+) -> Result<String, FsError> {
+    replace::replace(path, old, new, mode, expected_replacements, workspaces)
 }
 
 pub(crate) fn glob(
     path: &ParsedPath,
     pattern: &str,
     options: GlobOptions,
-    capability_domain_state: &Value,
-) -> Result<Value, FsError> {
-    glob::glob(path, pattern, options, capability_domain_state)
+    workspaces: &BTreeMap<String, PathBuf>,
+) -> Result<String, FsError> {
+    glob::glob(path, pattern, options, workspaces)
 }
 
 pub(crate) fn search(
     path: &ParsedPath,
     pattern: &str,
     options: SearchOptions,
-    capability_domain_state: &Value,
-) -> Result<Value, FsError> {
-    search::search(path, pattern, options, capability_domain_state)
+    workspaces: &BTreeMap<String, PathBuf>,
+) -> Result<String, FsError> {
+    search::search(path, pattern, options, workspaces)
 }

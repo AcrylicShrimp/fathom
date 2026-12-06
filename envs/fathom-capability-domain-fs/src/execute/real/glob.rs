@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use fathom_protocol::format_workspace_uri;
 use glob::Pattern;
-use serde_json::{Value, json};
 
 use super::super::error::FsError;
 use super::super::path::{ParsedPath, resolve_target_path};
@@ -13,8 +14,8 @@ pub(crate) fn glob(
     path: &ParsedPath,
     pattern: &str,
     options: GlobOptions,
-    capability_domain_state: &Value,
-) -> Result<Value, FsError> {
+    workspaces: &BTreeMap<String, PathBuf>,
+) -> Result<String, FsError> {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return Err(FsError::invalid_args(
@@ -25,13 +26,13 @@ pub(crate) fn glob(
         FsError::invalid_args(format!("invalid glob pattern `{pattern}`: {error}"))
     })?;
 
-    let (base_path, target) = resolve_target_path(capability_domain_state, &path.rel_path)?;
+    let (base_path, target) = resolve_target_path(workspaces, path)?;
     let metadata = fs::metadata(&target).map_err(map_io_error)?;
     let target_is_dir = metadata.is_dir();
     if !target_is_dir && !metadata.is_file() {
         return Err(FsError::not_file(format!(
             "`{}` is not a file",
-            path.normalized_path()
+            path.normalized_uri()
         )));
     }
 
@@ -46,12 +47,12 @@ pub(crate) fn glob(
     for candidate in candidates {
         let rel_base = candidate
             .strip_prefix(&base_path)
-            .map_err(|_| FsError::permission_denied("path escaped filesystem base path"))?;
+            .map_err(|_| FsError::permission_denied("path escaped workspace root"))?;
         let rel_base_string = path_for_output(rel_base);
         let rel_scope_string = if target_is_dir {
             let rel_scope = candidate
                 .strip_prefix(&target)
-                .map_err(|_| FsError::permission_denied("path escaped filesystem base path"))?;
+                .map_err(|_| FsError::permission_denied("path escaped workspace root"))?;
             path_for_output(rel_scope)
         } else {
             candidate
@@ -61,7 +62,7 @@ pub(crate) fn glob(
         };
 
         if compiled.matches(&rel_scope_string) || compiled.matches(&rel_base_string) {
-            matches.push(rel_base_string);
+            matches.push(format_workspace_uri(&path.alias, &rel_base_string));
         }
     }
 
@@ -72,10 +73,20 @@ pub(crate) fn glob(
         matches.truncate(options.max_results);
     }
 
-    Ok(json!({
-        "matches": matches,
-        "truncated": truncated,
-    }))
+    let mut out = format!(
+        "path: {} | pattern: {pattern} | matches: {} | truncated: {truncated}",
+        path.normalized_uri(),
+        matches.len()
+    );
+    if matches.is_empty() {
+        out.push_str("\n(no matches)");
+        return Ok(out);
+    }
+    for item in matches {
+        out.push('\n');
+        out.push_str(&item);
+    }
+    Ok(out)
 }
 
 fn collect_files_recursive(
