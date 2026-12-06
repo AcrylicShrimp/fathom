@@ -1,8 +1,10 @@
 pub mod harness;
+pub mod memory;
 pub mod registry;
 pub mod system;
 
 pub use harness::{HARNESS_CAPABILITY_DOMAIN_ID, HarnessDomain};
+pub use memory::{MEMORY_CAPABILITY_DOMAIN_ID, MemoryDomain};
 pub use registry::{
     ACTION_BACKGROUND_KEY, CapabilityDomainRegistry, DomainSummary, ROOM_COMPACT_TOOL_NAME,
     ROOM_PASS_TOOL_NAME, ROOM_POST_MESSAGE_TOOL_NAME, ResolvedAction,

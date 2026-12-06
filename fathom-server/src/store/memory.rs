@@ -408,6 +408,61 @@ pub fn list_curated(
     Ok(out)
 }
 
+pub fn delete_curated(
+    conn: &mut Connection,
+    memory_id: &MemoryId,
+    entry_key: &str,
+) -> Result<BTreeMap<MemoryId, u64>, AppError> {
+    let entry_key = entry_key.trim();
+    if entry_key.is_empty() {
+        return Err(AppError::BadRequest(
+            "entry_key must not be empty".to_string(),
+        ));
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let _ = tx
+        .query_row(
+            "SELECT id FROM memory_stores WHERE id = ?1",
+            params![memory_id.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound(format!("memory store `{memory_id}` not found")))?;
+
+    let content: String = tx
+        .query_row(
+            "SELECT content FROM memory_curated WHERE memory_id = ?1 AND entry_key = ?2",
+            params![memory_id.as_str(), entry_key],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "curated entry `{entry_key}` not found in memory store `{memory_id}`"
+            ))
+        })?;
+
+    let now = now_unix_ms();
+    let archive_id = new_id("marc");
+    tx.execute(
+        "INSERT INTO memory_archive_fts (archive_id, memory_id, entry_key, content, archived_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![archive_id, memory_id.as_str(), entry_key, content, now],
+    )?;
+    tx.execute(
+        "DELETE FROM memory_curated WHERE memory_id = ?1 AND entry_key = ?2",
+        params![memory_id.as_str(), entry_key],
+    )?;
+    tx.execute(
+        "UPDATE memory_stores SET revision = revision + 1 WHERE id = ?1",
+        params![memory_id.as_str()],
+    )?;
+    let revs = list_memory_revs_tx(&tx)?;
+    tx.commit()?;
+    Ok(revs)
+}
+
 pub fn archive_inbox(
     conn: &mut Connection,
     memory_id: &MemoryId,

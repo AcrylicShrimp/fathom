@@ -128,7 +128,9 @@ pub fn build_router(control: ControlPlane) -> Router {
         )
         .route(
             "/v1/memory/curated",
-            get(memory::list_curated).put(memory::upsert_curated),
+            get(memory::list_curated)
+                .put(memory::upsert_curated)
+                .delete(memory::delete_curated),
         )
         .route("/v1/memory/archive", post(memory::archive_inbox))
         .route("/v1/memory/search", get(memory::search_archive))

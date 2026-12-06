@@ -920,6 +920,24 @@ impl ControlPlane {
             .with_conn(|conn| store_memory::list_curated(conn, memory_id))
     }
 
+    pub fn delete_memory_curated(
+        &self,
+        caller: &ActorId,
+        memory_id: &MemoryId,
+        entry_key: &str,
+    ) -> Result<(), AppError> {
+        self.authorize(caller, "memory.curated.delete", Some(memory_id.as_str()))?;
+        let _guard = self
+            .config_commit_lock
+            .lock()
+            .map_err(|_| AppError::Internal("config commit lock poisoned".to_string()))?;
+        let revs = self
+            .store
+            .with_conn(|conn| store_memory::delete_curated(conn, memory_id, entry_key))?;
+        self.refresh_memory_revs(revs);
+        Ok(())
+    }
+
     pub fn archive_memory_inbox(
         &self,
         caller: &ActorId,

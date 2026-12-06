@@ -26,6 +26,12 @@ pub struct MemoryCuratedQuery {
 }
 
 #[derive(Deserialize)]
+pub struct DeleteMemoryCuratedQuery {
+    pub memory_id: MemoryId,
+    pub entry_key: String,
+}
+
+#[derive(Deserialize)]
 pub struct MemorySearchQuery {
     pub q: String,
     pub memory_id: Option<MemoryId>,
@@ -88,6 +94,15 @@ pub async fn list_curated(
 ) -> Result<Json<ListMemoryCuratedResponse>, AppError> {
     let entries = control.list_memory_curated(&caller, &query.memory_id)?;
     Ok(Json(ListMemoryCuratedResponse { entries }))
+}
+
+pub async fn delete_curated(
+    State(control): State<ControlPlane>,
+    AuthenticatedActor(caller): AuthenticatedActor,
+    Query(query): Query<DeleteMemoryCuratedQuery>,
+) -> Result<StatusCode, AppError> {
+    control.delete_memory_curated(&caller, &query.memory_id, &query.entry_key)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn archive_inbox(
