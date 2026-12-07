@@ -17,7 +17,7 @@ async fn jina_read_url_rejects_invalid_url() {
     let args = json!({
         "url": "file:///tmp/nope"
     });
-    let outcome = execute_action("read_url", args.to_string().as_str(), &json!({}), 10_000)
+    let outcome = execute_action("read_url", args.to_string().as_str(), 10_000)
         .await
         .expect("jina__read_url should dispatch");
     let (code, _) = expect_error(outcome);
@@ -39,7 +39,7 @@ async fn jina_read_url_requires_auth_key() {
         return;
     }
 
-    let outcome = execute_action("read_url", args.to_string().as_str(), &json!({}), 10_000)
+    let outcome = execute_action("read_url", args.to_string().as_str(), 10_000)
         .await
         .expect("jina__read_url should dispatch");
     let (code, _) = expect_error(outcome);
@@ -52,7 +52,7 @@ async fn jina_read_url_rejects_removed_cache_and_cookie_fields() {
         "url": "https://example.com",
         "no_cache": true
     });
-    let outcome = execute_action("read_url", args.to_string().as_str(), &json!({}), 10_000)
+    let outcome = execute_action("read_url", args.to_string().as_str(), 10_000)
         .await
         .expect("jina__read_url should dispatch");
     let (code, msg) = expect_error(outcome);
@@ -63,7 +63,7 @@ async fn jina_read_url_rejects_removed_cache_and_cookie_fields() {
         "url": "https://example.com",
         "set_cookie": "Consent=1"
     });
-    let outcome = execute_action("read_url", args.to_string().as_str(), &json!({}), 10_000)
+    let outcome = execute_action("read_url", args.to_string().as_str(), 10_000)
         .await
         .expect("jina__read_url should dispatch");
     let (code, msg) = expect_error(outcome);

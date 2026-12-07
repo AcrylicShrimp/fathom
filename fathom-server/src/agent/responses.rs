@@ -761,16 +761,16 @@ mod tests {
     #[test]
     fn resolves_endpoint_variants_cleanly() {
         assert_eq!(
-            resolve_responses_url("http://ashrimp-mbp:8000/v1/responses"),
-            "http://ashrimp-mbp:8000/v1/responses"
+            resolve_responses_url("http://127.0.0.1:8000/v1/responses"),
+            "http://127.0.0.1:8000/v1/responses"
         );
         assert_eq!(
-            resolve_responses_url("http://ashrimp-mbp:8000/v1/"),
-            "http://ashrimp-mbp:8000/v1/responses"
+            resolve_responses_url("http://127.0.0.1:8000/v1/"),
+            "http://127.0.0.1:8000/v1/responses"
         );
         assert_eq!(
-            resolve_responses_url("http://ashrimp-mbp:8000"),
-            "http://ashrimp-mbp:8000/v1/responses"
+            resolve_responses_url("http://127.0.0.1:8000"),
+            "http://127.0.0.1:8000/v1/responses"
         );
     }
 

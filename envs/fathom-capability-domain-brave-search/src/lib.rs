@@ -80,21 +80,16 @@ impl CapabilityDomain for BraveSearchDomain {
             };
 
             let started_at = Instant::now();
-            let mut result = execute_action(
-                action_name,
-                &args_json,
-                &Value::Null,
-                self.execution_timeout_ms,
-            )
-            .await
-            .unwrap_or_else(|| {
-                CapabilityActionResult::runtime_error(
-                    "unknown_action",
-                    format!("brave_search action `{action_name}` is not implemented"),
-                    None,
-                    0,
-                )
-            });
+            let mut result = execute_action(action_name, &args_json, self.execution_timeout_ms)
+                .await
+                .unwrap_or_else(|| {
+                    CapabilityActionResult::runtime_error(
+                        "unknown_action",
+                        format!("brave_search action `{action_name}` is not implemented"),
+                        None,
+                        0,
+                    )
+                });
             if result.execution_time_ms == 0 {
                 result.execution_time_ms =
                     started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;

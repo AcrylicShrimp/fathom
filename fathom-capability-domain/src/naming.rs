@@ -27,8 +27,8 @@ mod tests {
     #[test]
     fn renders_canonical_action_id() {
         assert_eq!(
-            canonical_action_id("system", "get_time"),
-            "system__get_time"
+            canonical_action_id("history", "read_events"),
+            "history__read_events"
         );
     }
 }

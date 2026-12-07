@@ -32,7 +32,6 @@ struct ReadUrlArgs {
 pub async fn execute_action(
     action_name: &str,
     args_json: &str,
-    _environment_state: &Value,
     execution_timeout_ms: u64,
 ) -> Option<CapabilityActionResult> {
     match action_name {

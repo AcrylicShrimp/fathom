@@ -134,7 +134,7 @@ mod tests {
                     "local".to_string(),
                     ModelProfile {
                         id: "local".to_string(),
-                        base_url: "http://ashrimp-mbp:8000/v1/responses".to_string(),
+                        base_url: "http://127.0.0.1:8000/v1/responses".to_string(),
                         model: "Inkling-2-Mini-Unbound-oQ4e".to_string(),
                         api_key_env: Some("OMLX_API_KEY".to_string()),
                         temperature: None,

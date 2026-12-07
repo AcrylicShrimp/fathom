@@ -1488,7 +1488,7 @@ async fn kv_cache_prefix_byte_equality_contract_delta_reattach_and_privacy_rebui
     server_task.abort();
 }
 
-#[ignore = "requires live local oMLX server on http://ashrimp-mbp:8000 and OMLX_API_KEY"]
+#[ignore = "requires live local oMLX server on http://127.0.0.1:8000 and OMLX_API_KEY"]
 #[tokio::test]
 async fn live_omlx_multi_actor_room_scenario() {
     ensure_omlx_api_key_loaded();
