@@ -10,7 +10,7 @@ use tokio::time::{Duration, Instant, timeout};
 use super::error::ShellError;
 
 #[derive(Debug, Clone)]
-pub(crate) struct RealRunOptions {
+pub(crate) struct RunOptions {
     /// None = unlimited (run until exit or cancellation).
     pub(crate) timeout_ms: Option<u64>,
     pub(crate) env_overrides: BTreeMap<String, String>,
@@ -36,7 +36,7 @@ pub(crate) struct CommandExecution {
 pub(crate) async fn run_command(
     command: &str,
     cwd: &Path,
-    options: &RealRunOptions,
+    options: &RunOptions,
 ) -> Result<CommandExecution, ShellError> {
     let mut process = build_shell_command(command);
     process.current_dir(cwd);

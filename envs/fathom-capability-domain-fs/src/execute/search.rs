@@ -6,10 +6,16 @@ use fathom_protocol::format_workspace_uri;
 use glob::Pattern;
 use regex::RegexBuilder;
 
-use super::super::error::FsError;
-use super::super::path::{ParsedPath, resolve_target_path};
-use super::SearchOptions;
 use super::common::{is_hidden_name, map_io_error, path_for_output, read_utf8_file};
+use super::error::FsError;
+use super::path::{ParsedPath, resolve_target_path};
+
+#[derive(Debug, Clone)]
+pub(crate) struct SearchOptions {
+    pub(crate) include: Vec<String>,
+    pub(crate) max_results: usize,
+    pub(crate) case_sensitive: bool,
+}
 
 pub(crate) fn search(
     path: &ParsedPath,

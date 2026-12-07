@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use super::super::error::FsError;
-use super::super::path::{ParsedPath, resolve_target_path};
 use super::common::map_io_error;
+use super::error::FsError;
+use super::path::{ParsedPath, resolve_target_path};
 
 pub(crate) fn write(
     path: &ParsedPath,

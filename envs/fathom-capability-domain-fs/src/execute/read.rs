@@ -3,10 +3,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use super::super::error::FsError;
-use super::super::path::{ParsedPath, resolve_target_path};
-use super::ReadOptions;
 use super::common::{map_io_error, read_utf8_file};
+use super::error::FsError;
+use super::path::{ParsedPath, resolve_target_path};
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadOptions {
+    pub(crate) offset_line: usize,
+    pub(crate) limit_lines: usize,
+}
 
 pub(crate) fn read(
     path: &ParsedPath,

@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use super::super::error::FsError;
+use super::error::FsError;
 
 pub(crate) fn map_io_error(error: io::Error) -> FsError {
     match error.kind() {

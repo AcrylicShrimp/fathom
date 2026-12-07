@@ -5,10 +5,15 @@ use std::path::{Path, PathBuf};
 use fathom_protocol::format_workspace_uri;
 use glob::Pattern;
 
-use super::super::error::FsError;
-use super::super::path::{ParsedPath, resolve_target_path};
-use super::GlobOptions;
 use super::common::{is_hidden_name, map_io_error, path_for_output};
+use super::error::FsError;
+use super::path::{ParsedPath, resolve_target_path};
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GlobOptions {
+    pub(crate) max_results: usize,
+    pub(crate) include_hidden: bool,
+}
 
 pub(crate) fn glob(
     path: &ParsedPath,

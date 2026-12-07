@@ -1,6 +1,12 @@
+mod common;
 mod error;
+mod glob;
+mod list;
 mod path;
-mod real;
+mod read;
+mod replace;
+mod search;
+mod write;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,8 +16,11 @@ use fathom_protocol::format_workspace_uri;
 use serde::Deserialize;
 
 use self::error::FsError;
+use self::glob::GlobOptions;
+use self::list::ListOptions;
 use self::path::parse_path;
-use self::real::{GlobOptions, ListOptions, ReadOptions, SearchOptions};
+use self::read::ReadOptions;
+use self::search::SearchOptions;
 
 const LIST_DEFAULT_MAX_ENTRIES: usize = 200;
 const LIST_MAX_ENTRIES_CAP: usize = 5_000;
@@ -144,7 +153,7 @@ fn execute_list(args_json: &str, workspaces: &BTreeMap<String, PathBuf>) -> Capa
         Err(error) => return map_error(error),
     };
 
-    finalize_outcome(real::list(&parsed, options, workspaces))
+    finalize_outcome(list::list(&parsed, options, workspaces))
 }
 
 fn execute_read(args_json: &str, workspaces: &BTreeMap<String, PathBuf>) -> CapabilityActionResult {
@@ -161,7 +170,7 @@ fn execute_read(args_json: &str, workspaces: &BTreeMap<String, PathBuf>) -> Capa
         Err(error) => return map_error(error),
     };
 
-    finalize_outcome(real::read(&parsed, options, workspaces))
+    finalize_outcome(read::read(&parsed, options, workspaces))
 }
 
 fn execute_write(
@@ -177,7 +186,7 @@ fn execute_write(
         Err(error) => return map_error(error),
     };
 
-    finalize_outcome(real::write(
+    finalize_outcome(write::write(
         &parsed,
         &args.content,
         args.overwrite.unwrap_or(true),
@@ -209,7 +218,7 @@ fn execute_replace(
         Err(error) => return map_error(error),
     };
 
-    finalize_outcome(real::replace(
+    finalize_outcome(replace::replace(
         &parsed,
         &args.old,
         &args.new,
@@ -233,7 +242,7 @@ fn execute_glob(args_json: &str, workspaces: &BTreeMap<String, PathBuf>) -> Capa
         Err(error) => return map_error(error),
     };
 
-    finalize_outcome(real::glob(&parsed, &args.pattern, options, workspaces))
+    finalize_outcome(glob::glob(&parsed, &args.pattern, options, workspaces))
 }
 
 fn execute_search(
@@ -253,7 +262,7 @@ fn execute_search(
         Err(error) => return map_error(error),
     };
 
-    finalize_outcome(real::search(&parsed, &args.pattern, options, workspaces))
+    finalize_outcome(search::search(&parsed, &args.pattern, options, workspaces))
 }
 
 fn finalize_outcome(outcome: Result<String, FsError>) -> CapabilityActionResult {

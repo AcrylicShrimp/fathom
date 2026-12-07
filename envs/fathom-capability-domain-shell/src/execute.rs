@@ -1,6 +1,6 @@
 mod error;
 mod path;
-mod real;
+mod process;
 
 #[cfg(test)]
 mod tests;
@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use self::error::ShellError;
 use self::path::{ParsedPath, parse_path, resolve_target_dir};
-use self::real::{CommandExecution, RealRunOptions, run_command};
+use self::process::{CommandExecution, RunOptions, run_command};
 use crate::constants::{
     DEFAULT_MAX_STDERR_BYTES, DEFAULT_MAX_STDOUT_BYTES, MAX_COMMAND_BYTES, MAX_ENV_VARS,
     is_valid_env_key,
@@ -97,7 +97,7 @@ async fn execute_run_on_path(
         Err(error) => return map_error(&error, None, 0),
     };
 
-    let options = RealRunOptions {
+    let options = RunOptions {
         timeout_ms,
         env_overrides,
         max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
