@@ -204,6 +204,20 @@ pub struct ListRoomEventsResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMessageSearchHit {
+    pub room_id: RoomId,
+    pub seq: u64,
+    pub actor_id: ActorId,
+    pub created_at_unix_ms: i64,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchRoomEventsResponse {
+    pub hits: Vec<RoomMessageSearchHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
 pub enum RoomStreamFrame {
     Event { event: RoomEvent },

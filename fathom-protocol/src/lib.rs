@@ -37,7 +37,8 @@ pub use memory::{
 pub use room::{
     AppendRoomEventsRequest, AppendRoomEventsResponse, CompactRoomRequest, CompactRoomResponse,
     CompactionTrigger, CreateRoomRequest, ExecutionMode, ExecutionStatus, ListRoomEventsResponse,
-    ListRoomsResponse, Room, RoomEvent, RoomEventKind, RoomStreamFrame,
+    ListRoomsResponse, Room, RoomEvent, RoomEventKind, RoomMessageSearchHit, RoomStreamFrame,
+    SearchRoomEventsResponse,
 };
 pub use schedule::{
     CreateScheduleRequest, ListScheduleRunsResponse, ListSchedulesResponse, Schedule, ScheduleRun,

@@ -2,11 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use fathom_protocol::{
-    ActorId, AttachedWorkspace, EventId, Room, RoomEvent, RoomEventKind, RoomId, WorkspaceId,
-    normalize_workspace_alias,
+    ActorId, AttachedWorkspace, EventId, Room, RoomEvent, RoomEventKind, RoomId,
+    RoomMessageSearchHit, WorkspaceId, normalize_workspace_alias,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
+    types::Value as SqlValue,
+};
 
+use super::sanitize_fts_query;
 use crate::error::AppError;
 use crate::util::{new_id, now_unix_ms};
 
@@ -119,24 +123,126 @@ pub fn list_room_events(
     )?;
     let rows = stmt.query_map(
         params![room_id.as_str(), after_seq as i64, capped_limit],
-        |row| {
-            let room_id = RoomId::new(row.get::<_, String>(0)?);
-            let seq = row.get::<_, i64>(1)? as u64;
-            let event_id = EventId::new(row.get::<_, String>(2)?);
-            let actor_id = ActorId::new(row.get::<_, String>(3)?);
-            let created_at_unix_ms = row.get::<_, i64>(4)?;
-            let kind_json = row.get::<_, String>(5)?;
-            Ok((
-                room_id,
-                seq,
-                event_id,
-                actor_id,
-                created_at_unix_ms,
-                kind_json,
-            ))
-        },
+        raw_room_event_row,
     )?;
+    collect_room_events(rows)
+}
 
+pub fn list_room_events_range(
+    conn: &Connection,
+    room_id: &RoomId,
+    from_seq: u64,
+    to_seq: Option<u64>,
+    limit: usize,
+) -> Result<Vec<RoomEvent>, AppError> {
+    let _ = get_room(conn, room_id)?;
+    let capped_limit = limit.clamp(1, 500) as i64;
+    let mut sql = String::from(
+        "SELECT room_id, seq, event_id, actor_id, created_at_ms, kind_json
+         FROM room_events
+         WHERE room_id = ?1 AND seq >= ?2",
+    );
+    let mut bind_params = vec![
+        SqlValue::Text(room_id.as_str().to_string()),
+        SqlValue::Integer(from_seq as i64),
+    ];
+    if let Some(max_seq) = to_seq {
+        sql.push_str(&format!(" AND seq <= ?{}", bind_params.len() + 1));
+        bind_params.push(SqlValue::Integer(max_seq as i64));
+    }
+    sql.push_str(&format!(
+        " ORDER BY seq ASC LIMIT ?{}",
+        bind_params.len() + 1
+    ));
+    bind_params.push(SqlValue::Integer(capped_limit));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(bind_params), raw_room_event_row)?;
+    collect_room_events(rows)
+}
+
+pub fn search_room_messages(
+    conn: &Connection,
+    room_id: &RoomId,
+    query: &str,
+    actor_id: Option<&ActorId>,
+    after_seq: Option<u64>,
+    before_seq: Option<u64>,
+    limit: usize,
+) -> Result<Vec<RoomMessageSearchHit>, AppError> {
+    let _ = get_room(conn, room_id)?;
+    let Some(fts_query) = sanitize_fts_query(query) else {
+        return Ok(Vec::new());
+    };
+    let capped_limit = limit.clamp(1, 100) as i64;
+
+    let mut sql = String::from(
+        "SELECT room_id, CAST(seq AS INTEGER), actor_id, CAST(created_at_ms AS INTEGER), content
+         FROM room_events_fts
+         WHERE room_events_fts MATCH ?1 AND room_id = ?2",
+    );
+    let mut bind_params = vec![
+        SqlValue::Text(fts_query),
+        SqlValue::Text(room_id.as_str().to_string()),
+    ];
+    if let Some(actor) = actor_id {
+        sql.push_str(&format!(" AND actor_id = ?{}", bind_params.len() + 1));
+        bind_params.push(SqlValue::Text(actor.as_str().to_string()));
+    }
+    if let Some(min_seq) = after_seq {
+        sql.push_str(&format!(
+            " AND CAST(seq AS INTEGER) > ?{}",
+            bind_params.len() + 1
+        ));
+        bind_params.push(SqlValue::Integer(min_seq as i64));
+    }
+    if let Some(max_seq) = before_seq {
+        sql.push_str(&format!(
+            " AND CAST(seq AS INTEGER) < ?{}",
+            bind_params.len() + 1
+        ));
+        bind_params.push(SqlValue::Integer(max_seq as i64));
+    }
+    sql.push_str(&format!(
+        " ORDER BY rank, CAST(seq AS INTEGER) DESC LIMIT ?{}",
+        bind_params.len() + 1
+    ));
+    bind_params.push(SqlValue::Integer(capped_limit));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(bind_params), |row| {
+        Ok(RoomMessageSearchHit {
+            room_id: RoomId::new(row.get::<_, String>(0)?),
+            seq: row.get::<_, i64>(1)? as u64,
+            actor_id: ActorId::new(row.get::<_, String>(2)?),
+            created_at_unix_ms: row.get::<_, i64>(3)?,
+            content: row.get(4)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+type RawRoomEventRow = (RoomId, u64, EventId, ActorId, i64, String);
+
+fn raw_room_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRoomEventRow> {
+    Ok((
+        RoomId::new(row.get::<_, String>(0)?),
+        row.get::<_, i64>(1)? as u64,
+        EventId::new(row.get::<_, String>(2)?),
+        ActorId::new(row.get::<_, String>(3)?),
+        row.get::<_, i64>(4)?,
+        row.get::<_, String>(5)?,
+    ))
+}
+
+fn collect_room_events<I>(rows: I) -> Result<Vec<RoomEvent>, AppError>
+where
+    I: Iterator<Item = rusqlite::Result<RawRoomEventRow>>,
+{
     let mut out = Vec::new();
     for row in rows {
         let (room_id, seq, event_id, actor_id, created_at_unix_ms, kind_json) = row?;
@@ -270,6 +376,19 @@ pub(super) fn append_room_events_tx(
                 kind_json
             ],
         )?;
+        if let RoomEventKind::MessagePosted { content, .. } = &kind {
+            tx.execute(
+                "INSERT INTO room_events_fts (room_id, seq, actor_id, created_at_ms, content)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    room_id.as_str(),
+                    seq as i64,
+                    actor_id.as_str(),
+                    created_at_unix_ms,
+                    content
+                ],
+            )?;
+        }
         emitted.push(RoomEvent {
             room_id: room_id.clone(),
             seq,
@@ -285,6 +404,50 @@ pub(super) fn append_room_events_tx(
         params![last_seq as i64, room_id.as_str()],
     )?;
     Ok(emitted)
+}
+
+pub(super) fn backfill_room_events_fts_tx(tx: &Transaction<'_>) -> Result<usize, AppError> {
+    let existing: i64 =
+        tx.query_row("SELECT COUNT(*) FROM room_events_fts", [], |row| row.get(0))?;
+    if existing > 0 {
+        return Ok(0);
+    }
+
+    let rows = {
+        let mut stmt = tx.prepare(
+            "SELECT room_id, seq, actor_id, created_at_ms, kind_json
+             FROM room_events ORDER BY room_id ASC, seq ASC",
+        )?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in mapped {
+            out.push(item?);
+        }
+        out
+    };
+
+    let mut backfilled = 0usize;
+    for (room_id, seq, actor_id, created_at_ms, kind_json) in rows {
+        if let Ok(RoomEventKind::MessagePosted { content, .. }) =
+            serde_json::from_str::<RoomEventKind>(&kind_json)
+        {
+            tx.execute(
+                "INSERT INTO room_events_fts (room_id, seq, actor_id, created_at_ms, content)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![room_id, seq, actor_id, created_at_ms, content],
+            )?;
+            backfilled += 1;
+        }
+    }
+    Ok(backfilled)
 }
 
 fn apply_event_projection_tx(

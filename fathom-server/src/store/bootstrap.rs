@@ -12,7 +12,7 @@ use crate::util::now_unix_ms;
 
 use super::config::{insert_generation_tx, load_latest_generation_tx, load_latest_known_good_tx};
 use super::memory::{auto_ingest_friction_tx, ensure_memory_store_tx, list_memory_revs_tx};
-use super::rooms::append_room_events_tx;
+use super::rooms::{append_room_events_tx, backfill_room_events_fts_tx};
 use super::tokens::issue_token_tx;
 
 pub struct BootstrapOutcome {
@@ -75,6 +75,7 @@ pub fn bootstrap_and_prepare_boot(
     };
 
     let (active_generation, rolled_back_event) = prepare_boot_generation_tx(&tx)?;
+    let _ = backfill_room_events_fts_tx(&tx)?;
     let memory_revs = list_memory_revs_tx(&tx)?;
     tx.commit()?;
 

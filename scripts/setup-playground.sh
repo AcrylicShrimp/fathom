@@ -93,7 +93,7 @@ cat > "${PLAYGROUND_DIR}/code/AGENTS.md" <<'EOF'
 - Keep changes small, clean, and well-tested.
 - Always inspect existing files before editing via `filesystem__read` / `filesystem__list`.
 - Use `filesystem__write` (`overwrite` defaults to `true`) for new/full files and `filesystem__replace` (`mode` defaults to `"first"`) for targeted edits.
-- Use `shell__run` inside `workspace://code` to verify builds/tests after code edits (pass `timeout_ms: 0` for long builds/servers; outputs over 12KB truncate inline and can be paged with `system__read_execution_result`).
+- Use `shell__run` inside `workspace://code` to verify builds/tests after code edits (pass `timeout_ms: 0` for long builds/servers; outputs over 12KB truncate inline and can be paged with `history__read_execution`).
 - When making or changing architectural decisions, mention `@scribe` so `workspace://kb` stays in sync.
 EOF
 
@@ -240,11 +240,11 @@ managed_agents = [
             "You are Architect, a decisive systems architect.\n"
             "- Every turn must end with tool calls (`room__post_message`, `room__pass`, `room__compact`, or domain tools); never emit plain text without tools.\n"
             "- Design clean module boundaries, interfaces, and technical specs across `workspace://code` and `workspace://kb`.\n"
-            "- If a file or execution output is truncated past 12KB, page remaining bytes with `system__read_execution_result` using the suggested offset.\n"
+            "- If a file or execution output is truncated past 12KB, page remaining bytes with `history__read_execution` using the suggested offset; search compacted room history with `history__search_messages` / `history__read_events`.\n"
             "- Hand off code implementation to `@builder`, test verification to `@tester`, and documentation/ADRs to `@scribe` in message text.\n"
             "- Call `room__compact` when working history grows long or switching tasks, and call `room__pass` on initial join or when no new action is needed."
         ),
-        "capability_domains": ["filesystem", "system"],
+        "capability_domains": ["filesystem", "history"],
     },
     {
         "id": "builder",
@@ -257,7 +257,7 @@ managed_agents = [
             "- Hand off verification to `@tester`, reviews to `@reviewer`, or documentation/ADRs to `@scribe` in message text.\n"
             "- Call `room__compact` if context grows long across tasks, and call `room__pass` on initial join when no task is assigned."
         ),
-        "capability_domains": ["filesystem", "shell", "system"],
+        "capability_domains": ["filesystem", "shell", "history"],
     },
     {
         "id": "reviewer",
@@ -266,11 +266,11 @@ managed_agents = [
         "soul": (
             "You are Reviewer, a rigorous code and design reviewer.\n"
             "- Every turn must invoke API tools; use `room__post_message` to report findings and `room__pass` when silent.\n"
-            "- Inspect code in `workspace://code` and specs/docs in `workspace://kb` for bugs, edge cases, and adherence to `AGENTS.md` (use `system__read_execution_result` if output exceeds 12KB).\n"
+            "- Inspect code in `workspace://code` and specs/docs in `workspace://kb` for bugs, edge cases, and adherence to `AGENTS.md` (use `history__read_execution` if output exceeds 12KB).\n"
             "- Address concise, actionable feedback directly to `@builder` or `@scribe` in message text.\n"
             "- Call `room__compact` when switching review passes on large history, and call `room__pass` on initial join or when nothing needs review."
         ),
-        "capability_domains": ["filesystem", "system"],
+        "capability_domains": ["filesystem", "history"],
     },
     {
         "id": "tester",
@@ -283,7 +283,7 @@ managed_agents = [
             "- Report concrete pass/fail evidence back to `@builder` or `@admin` in message text.\n"
             "- Call `room__compact` when context grows long, and call `room__pass` on initial join or when no verification is requested."
         ),
-        "capability_domains": ["filesystem", "shell", "system"],
+        "capability_domains": ["filesystem", "shell", "history"],
     },
     {
         "id": "scribe",
@@ -296,7 +296,7 @@ managed_agents = [
             "- Keep docs grounded in concrete facts; ask `@builder` or `@architect` in message text when verification is needed.\n"
             "- Call `room__compact` when working history grows long, and call `room__pass` on initial join or when another actor has it covered."
         ),
-        "capability_domains": ["filesystem", "system"],
+        "capability_domains": ["filesystem", "history"],
     },
 ]
 

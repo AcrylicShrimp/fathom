@@ -245,7 +245,7 @@ pub async fn summarize_compaction_plan(
          ### Active Tasks & Handoffs\n\
          ### Open Questions & Key References\n\n\
          Strict rules:\n\
-         - Preserve exact `workspace://` URIs, `execution_id`s, `actor_id`s, `message_id`s, and `seq` numbers so earlier outputs can be re-inspected via `system__get_execution` or `filesystem__read`.\n\
+         - Preserve exact `workspace://` URIs, `execution_id`s, `actor_id`s, `message_id`s, and `seq` numbers so earlier outputs can be re-inspected via `history__get_execution`, `history__read_events`, or `filesystem__read`.\n\
          - Merge any Previous Summary cleanly with the New Transcript Chunk so nothing important is lost.\n\
          - Do NOT repeat room participants, attached workspaces, schedules, capability definitions, soul instructions, or curated memories — the harness rebuilds those authoritatively in the baseline.\n\
          - Output Markdown summary text only (no tool syntax, no preamble)."
@@ -303,7 +303,7 @@ pub async fn summarize_compaction_plan(
 
 pub fn build_fallback_drop_summary(plan: &CompactionPlan) -> String {
     let note = format!(
-        "[fallback_compaction_drop] Dropped {} entries through seq={} after summary failure; inspect earlier executions via system__list_executions / system__get_execution if needed.",
+        "[fallback_compaction_drop] Dropped {} entries through seq={} after summary failure; inspect earlier room history via history__search_messages / history__read_events / history__list_executions if needed.",
         plan.dropped_entries, plan.compacted_through_seq
     );
     match plan.previous_summary.as_deref().map(str::trim) {

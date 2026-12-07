@@ -482,7 +482,7 @@ async fn scenario_a_atomic_batch_workspace_agents_md_and_nested_discovery() {
                     capability_domains: std::collections::BTreeSet::from([
                         "filesystem".to_string(),
                         "shell".to_string(),
-                        "system".to_string(),
+                        "history".to_string(),
                     ]),
                 }),
             },
@@ -920,7 +920,7 @@ async fn scenario_c_foreground_budget_background_unblocked_room_system_inspectio
         "mock-reviewer",
         vec![
             MockStep::pass(), // join
-            MockStep::tool("system__list_executions", json!({})),
+            MockStep::tool("history__list_executions", json!({})),
             MockStep::tool(
                 "room__post_message",
                 json!({ "content": "Reviewer answered concurrently" }),
@@ -995,7 +995,7 @@ async fn scenario_c_foreground_budget_background_unblocked_room_system_inspectio
                     model_profile_id: Some("arch".to_string()),
                     capability_domains: std::collections::BTreeSet::from([
                         "shell".to_string(),
-                        "system".to_string(),
+                        "history".to_string(),
                     ]),
                 }),
             },
@@ -1015,7 +1015,7 @@ async fn scenario_c_foreground_budget_background_unblocked_room_system_inspectio
                 managed_agent: Some(UpsertManagedAgentInput {
                     soul: "Inspect execution statuses.".to_string(),
                     model_profile_id: Some("rev".to_string()),
-                    capability_domains: std::collections::BTreeSet::from(["system".to_string()]),
+                    capability_domains: std::collections::BTreeSet::from(["history".to_string()]),
                 }),
             },
         )
@@ -1550,7 +1550,7 @@ async fn live_omlx_multi_actor_room_scenario() {
                     model_profile_id: None,
                     capability_domains: std::collections::BTreeSet::from([
                         "filesystem".to_string(),
-                        "system".to_string(),
+                        "history".to_string(),
                     ]),
                 }),
             },
@@ -1570,7 +1570,7 @@ async fn live_omlx_multi_actor_room_scenario() {
                 managed_agent: Some(UpsertManagedAgentInput {
                     soul: "Be concise. On initial join call `room__pass`. When `@architect` sends you a verification code, confirm receipt using `room__post_message` mentioning `@alice`.".to_string(),
                     model_profile_id: None,
-                    capability_domains: std::collections::BTreeSet::from(["system".to_string()]),
+                    capability_domains: std::collections::BTreeSet::from(["history".to_string()]),
                 }),
             },
         )
@@ -2666,8 +2666,8 @@ async fn inline_12kb_cap_and_paging_never_retruncates_and_shell_keeps_tail() {
                     "omitted middle should not appear in truncated inline output"
                 );
                 MockStep::tool(
-                    "system__read_execution_result",
-                    json!({ "execution_id": exec_id, "offset": 8192, "limit": 8192 }),
+                    "history__read_execution",
+                    json!({ "execution_id": exec_id, "stream": "result", "offset": 8192, "limit": 8192 }),
                 )
             }),
             MockStep::tool(
@@ -2728,7 +2728,7 @@ async fn inline_12kb_cap_and_paging_never_retruncates_and_shell_keeps_tail() {
                     capability_domains: std::collections::BTreeSet::from([
                         "filesystem".to_string(),
                         "shell".to_string(),
-                        "system".to_string(),
+                        "history".to_string(),
                     ]),
                 }),
             },

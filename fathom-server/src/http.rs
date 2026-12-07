@@ -89,6 +89,10 @@ pub fn build_router(control: ControlPlane) -> Router {
             "/v1/rooms/{room_id}/events",
             get(rooms::list_room_events).post(rooms::append_room_events),
         )
+        .route(
+            "/v1/rooms/{room_id}/events/search",
+            get(rooms::search_room_events),
+        )
         .route("/v1/rooms/{room_id}/compact", post(rooms::compact_room))
         .route(
             "/v1/rooms/{room_id}/events/stream",

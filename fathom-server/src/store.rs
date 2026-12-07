@@ -52,3 +52,17 @@ impl Store {
         f(&mut guard)
     }
 }
+
+pub(super) fn sanitize_fts_query(raw: &str) -> Option<String> {
+    let terms = raw
+        .split_whitespace()
+        .map(str::trim)
+        .filter(|term| !term.is_empty())
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect::<Vec<_>>();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
+}

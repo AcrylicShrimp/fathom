@@ -104,18 +104,10 @@ pub(crate) async fn run_command(
 }
 
 fn build_shell_command(command: &str) -> Command {
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(command);
-        cmd
-    }
-    #[cfg(not(windows))]
-    {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-lc").arg(command);
-        cmd
-    }
+    let info = crate::runtime_info::detect_shell_runtime();
+    let mut cmd = Command::new(&info.shell_program);
+    cmd.args(&info.shell_args).arg(command);
+    cmd
 }
 
 async fn join_capture(

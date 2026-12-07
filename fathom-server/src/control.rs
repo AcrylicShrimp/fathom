@@ -13,7 +13,7 @@ use fathom_protocol::{
     Execution, ExecutionId, ExecutionMode, ExecutionPayloadSlice, ExecutionStatus,
     IssueTokenRequest, IssueTokenResponse, ListActorsResponse, ListConfigGenerationsResponse,
     MemoryArchiveHit, MemoryCuratedEntry, MemoryId, MemoryInboxItem, MemoryStore, Project,
-    ProjectId, RollbackConfigRequest, Room, RoomEvent, RoomEventKind, RoomId,
+    ProjectId, RollbackConfigRequest, Room, RoomEvent, RoomEventKind, RoomId, RoomMessageSearchHit,
     SYSTEM_FRICTION_MEMORY_ID, Schedule, ScheduleId, ScheduleRun, ScheduleRunOutcome, TokenId,
     UpdateActorRequest, UpdateScheduleRequest, UpsertManagedAgentRequest,
     UpsertMemoryCuratedRequest, Workspace, WorkspaceId,
@@ -528,6 +528,39 @@ impl ControlPlane {
         self.authorize(caller, "rooms.events.list", Some(room_id.as_str()))?;
         self.store
             .with_conn(|conn| store_rooms::list_room_events(conn, room_id, after_seq, limit))
+    }
+
+    pub fn list_room_events_range(
+        &self,
+        caller: &ActorId,
+        room_id: &RoomId,
+        from_seq: u64,
+        to_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<RoomEvent>, AppError> {
+        self.authorize(caller, "rooms.events.list", Some(room_id.as_str()))?;
+        self.store.with_conn(|conn| {
+            store_rooms::list_room_events_range(conn, room_id, from_seq, to_seq, limit)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_room_messages(
+        &self,
+        caller: &ActorId,
+        room_id: &RoomId,
+        query: &str,
+        actor_id: Option<&ActorId>,
+        after_seq: Option<u64>,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<RoomMessageSearchHit>, AppError> {
+        self.authorize(caller, "rooms.events.list", Some(room_id.as_str()))?;
+        self.store.with_conn(|conn| {
+            store_rooms::search_room_messages(
+                conn, room_id, query, actor_id, after_seq, before_seq, limit,
+            )
+        })
     }
 
     pub async fn append_room_events(

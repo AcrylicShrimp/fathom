@@ -82,6 +82,14 @@ pub fn apply_schema(conn: &Connection) -> Result<(), AppError> {
             PRIMARY KEY (room_id, seq)
         );
 
+        CREATE VIRTUAL TABLE IF NOT EXISTS room_events_fts USING fts5(
+            room_id UNINDEXED,
+            seq UNINDEXED,
+            actor_id UNINDEXED,
+            created_at_ms UNINDEXED,
+            content
+        );
+
         CREATE TABLE IF NOT EXISTS schedules (
             id               TEXT PRIMARY KEY,
             room_id          TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,

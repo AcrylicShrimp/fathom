@@ -8,8 +8,9 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use fathom_protocol::{
-    AppendRoomEventsRequest, AppendRoomEventsResponse, CompactRoomRequest, CompactRoomResponse,
-    CreateRoomRequest, ListRoomEventsResponse, ListRoomsResponse, Room, RoomId, RoomStreamFrame,
+    ActorId, AppendRoomEventsRequest, AppendRoomEventsResponse, CompactRoomRequest,
+    CompactRoomResponse, CreateRoomRequest, ListRoomEventsResponse, ListRoomsResponse, Room,
+    RoomId, RoomStreamFrame, SearchRoomEventsResponse,
 };
 use serde::Deserialize;
 use tokio_stream::StreamExt;
@@ -30,6 +31,20 @@ pub struct ListRoomEventsQuery {
 
 fn default_events_limit() -> usize {
     200
+}
+
+#[derive(Deserialize)]
+pub struct SearchRoomEventsQuery {
+    pub q: String,
+    pub actor_id: Option<ActorId>,
+    pub after_seq: Option<u64>,
+    pub before_seq: Option<u64>,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+}
+
+fn default_search_limit() -> usize {
+    20
 }
 
 pub async fn create_room(
@@ -66,6 +81,24 @@ pub async fn list_room_events(
 ) -> Result<Json<ListRoomEventsResponse>, AppError> {
     let events = control.list_room_events(&caller, &room_id, query.after_seq, query.limit)?;
     Ok(Json(ListRoomEventsResponse { events }))
+}
+
+pub async fn search_room_events(
+    State(control): State<ControlPlane>,
+    AuthenticatedActor(caller): AuthenticatedActor,
+    Path(room_id): Path<RoomId>,
+    Query(query): Query<SearchRoomEventsQuery>,
+) -> Result<Json<SearchRoomEventsResponse>, AppError> {
+    let hits = control.search_room_messages(
+        &caller,
+        &room_id,
+        &query.q,
+        query.actor_id.as_ref(),
+        query.after_seq,
+        query.before_seq,
+        query.limit,
+    )?;
+    Ok(Json(SearchRoomEventsResponse { hits }))
 }
 
 pub async fn append_room_events(

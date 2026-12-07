@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 use crate::control::ControlPlane;
 
 use super::harness::HarnessDomain;
+use super::history::HistoryDomain;
 use super::memory::MemoryDomain;
-use super::system::SystemDomain;
 
 pub const ACTION_BACKGROUND_KEY: &str = "background";
 pub const ROOM_COMPACT_TOOL_NAME: &str = "room__compact";
@@ -58,8 +58,8 @@ impl CapabilityDomainRegistry {
             Arc::new(FilesystemDomain::new()),
             Arc::new(ShellDomain::new()),
             Arc::new(HarnessDomain::new(control.clone())),
-            Arc::new(MemoryDomain::new(control.clone())),
-            Arc::new(SystemDomain::new(control)),
+            Arc::new(HistoryDomain::new(control.clone())),
+            Arc::new(MemoryDomain::new(control)),
             Arc::new(BraveSearchDomain::new()),
             Arc::new(JinaDomain::new()),
         ])
@@ -243,8 +243,8 @@ mod tests {
             "shell".to_string(),
             "filesystem".to_string(),
             "harness".to_string(),
+            "history".to_string(),
             "memory".to_string(),
-            "system".to_string(),
         ]));
         let names = tools
             .iter()
@@ -259,6 +259,11 @@ mod tests {
         assert!(names.contains(&"harness__update_global_config"));
         assert!(names.contains(&"harness__update_room"));
         assert!(names.contains(&"harness__upsert_managed_agent"));
+        assert!(names.contains(&"history__search_messages"));
+        assert!(names.contains(&"history__read_events"));
+        assert!(names.contains(&"history__list_executions"));
+        assert!(names.contains(&"history__get_execution"));
+        assert!(names.contains(&"history__read_execution"));
         assert!(names.contains(&"memory__list_stores"));
         assert!(names.contains(&"memory__list_inbox"));
         assert!(names.contains(&"memory__upsert_curated"));
@@ -266,7 +271,7 @@ mod tests {
         assert!(names.contains(&"memory__archive_inbox"));
         assert!(names.contains(&"memory__search_archive"));
         assert!(names.contains(&"shell__run"));
-        assert!(names.contains(&"system__get_execution"));
+        assert!(!names.iter().any(|name| name.starts_with("system__")));
         assert!(!names.contains(&"brave_search__web_search"));
 
         // Domain tools after built-ins must stay strictly sorted.

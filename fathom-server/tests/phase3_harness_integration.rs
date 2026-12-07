@@ -372,7 +372,7 @@ async fn scenario_e_agent_creates_updates_inspects_and_deletes_schedule_via_harn
         &started.control,
         "architect",
         "arch-profile",
-        &["harness", "system"],
+        &["harness", "history"],
         "Self-manage schedules cleanly.",
     );
     let admin = ActorId::new("admin");

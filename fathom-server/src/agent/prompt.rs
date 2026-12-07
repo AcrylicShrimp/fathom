@@ -322,8 +322,9 @@ impl PromptEpoch {
                 role: "user".to_string(),
                 label: "compaction_summary".to_string(),
                 content: format!(
-                    "## Compacted History Summary (through seq={})\n{}",
-                    cp.compacted_through_seq, cp.summary_text
+                    "## Compacted History Summary (through seq={})\n\
+                     (Earlier verbatim messages and executions through seq={} remain searchable via `history__search_messages`, `history__read_events`, and `history__get_execution`.)\n{}",
+                    cp.compacted_through_seq, cp.compacted_through_seq, cp.summary_text
                 ),
             });
         }
@@ -501,6 +502,7 @@ impl PromptEpoch {
         event: &RoomEvent,
         initial_history: bool,
     ) -> Vec<TimelineEntry> {
+        let ts = format_event_ts(event.created_at_unix_ms);
         match &event.kind {
             RoomEventKind::ParticipantAdded { target_actor_id } => {
                 self.last_seen_participants.insert(target_actor_id.clone());
@@ -510,8 +512,8 @@ impl PromptEpoch {
                 }
                 let text = if initial_history {
                     format!(
-                        "[seq={} ts={}] participant_added: `{}` (by `{}`)",
-                        event.seq, event.created_at_unix_ms, target_actor_id, event.actor_id
+                        "[seq={} ts={ts}] participant_added: `{}` (by `{}`)",
+                        event.seq, target_actor_id, event.actor_id
                     )
                 } else if let Some(actor) = snapshot.payload.actors.get(target_actor_id) {
                     let managed = snapshot
@@ -519,18 +521,13 @@ impl PromptEpoch {
                         .managed_agents
                         .contains_key(target_actor_id);
                     format!(
-                        "[seq={} ts={}] [contract_delta: participant_added] actor=`{}` display_name={:?} managed={} profile={:?}",
-                        event.seq,
-                        event.created_at_unix_ms,
-                        actor.id,
-                        actor.display_name,
-                        managed,
-                        actor.profile
+                        "[seq={} ts={ts}] [contract_delta: participant_added] actor=`{}` display_name={:?} managed={} profile={:?}",
+                        event.seq, actor.id, actor.display_name, managed, actor.profile
                     )
                 } else {
                     format!(
-                        "[seq={} ts={}] [contract_delta: participant_added] actor=`{}`",
-                        event.seq, event.created_at_unix_ms, target_actor_id
+                        "[seq={} ts={ts}] [contract_delta: participant_added] actor=`{}`",
+                        event.seq, target_actor_id
                     )
                 };
                 vec![TimelineEntry {
@@ -548,8 +545,8 @@ impl PromptEpoch {
                     kind: TimelineEntryKind::StructuralDelta,
                     execution_id: None,
                     payload: TimelinePayload::UserLine(format!(
-                        "[seq={} ts={}] [contract_delta: participant_removed] actor=`{}` (by `{}`)",
-                        event.seq, event.created_at_unix_ms, target_actor_id, event.actor_id
+                        "[seq={} ts={ts}] [contract_delta: participant_removed] actor=`{}` (by `{}`)",
+                        event.seq, target_actor_id, event.actor_id
                     )),
                 }]
             }
@@ -561,9 +558,8 @@ impl PromptEpoch {
                     .insert(alias.clone(), workspace_id.clone());
                 let text = if initial_history {
                     format!(
-                        "[seq={} ts={}] workspace_attached: alias=`{alias}` uri={} workspace_id=`{workspace_id}`",
+                        "[seq={} ts={ts}] workspace_attached: alias=`{alias}` uri={} workspace_id=`{workspace_id}`",
                         event.seq,
-                        event.created_at_unix_ms,
                         format_workspace_uri(alias, ".")
                     )
                 } else if let Some((attached_ws_id, root_path)) = workspace_roots.get(alias)
@@ -578,15 +574,14 @@ impl PromptEpoch {
                         None => " (no root AGENTS.md)".to_string(),
                     };
                     format!(
-                        "[seq={} ts={}] [contract_delta: workspace_attached] alias=`{alias}` uri={} workspace_id=`{workspace_id}`{agents_section}",
+                        "[seq={} ts={ts}] [contract_delta: workspace_attached] alias=`{alias}` uri={} workspace_id=`{workspace_id}`{agents_section}",
                         event.seq,
-                        event.created_at_unix_ms,
                         format_workspace_uri(alias, ".")
                     )
                 } else {
                     format!(
-                        "[seq={} ts={}] [contract_delta: workspace_attached] alias=`{alias}` workspace_id=`{workspace_id}` (later detached)",
-                        event.seq, event.created_at_unix_ms
+                        "[seq={} ts={ts}] [contract_delta: workspace_attached] alias=`{alias}` workspace_id=`{workspace_id}` (later detached)",
+                        event.seq
                     )
                 };
                 vec![TimelineEntry {
@@ -609,8 +604,8 @@ impl PromptEpoch {
                     kind: TimelineEntryKind::StructuralDelta,
                     execution_id: None,
                     payload: TimelinePayload::UserLine(format!(
-                        "[seq={} ts={}] [contract_delta: workspace_detached] alias=`{alias}` workspace_id=`{workspace_id}`",
-                        event.seq, event.created_at_unix_ms
+                        "[seq={} ts={ts}] [contract_delta: workspace_detached] alias=`{alias}` workspace_id=`{workspace_id}`",
+                        event.seq
                     )),
                 }]
             }
@@ -619,8 +614,8 @@ impl PromptEpoch {
                 kind: TimelineEntryKind::StructuralDelta,
                 execution_id: None,
                 payload: TimelinePayload::UserLine(format!(
-                    "[seq={} ts={}] [contract_delta: room_metadata_updated] title={:?} (by `{}`)",
-                    event.seq, event.created_at_unix_ms, title, event.actor_id
+                    "[seq={} ts={ts}] [contract_delta: room_metadata_updated] title={:?} (by `{}`)",
+                    event.seq, title, event.actor_id
                 )),
             }],
             RoomEventKind::MessagePosted {
@@ -654,13 +649,8 @@ impl PromptEpoch {
                         kind: TimelineEntryKind::Conversation,
                         execution_id: None,
                         payload: TimelinePayload::UserLine(format!(
-                            "[seq={} ts={}] message id=`{}` from=`{}`{}: {}",
-                            event.seq,
-                            event.created_at_unix_ms,
-                            message_id,
-                            event.actor_id,
-                            reply_note,
-                            content
+                            "[seq={} ts={ts}] message id=`{}` from=`{}`{}: {}",
+                            event.seq, message_id, event.actor_id, reply_note, content
                         )),
                     }]
                 }
@@ -689,8 +679,8 @@ impl PromptEpoch {
                         kind: TimelineEntryKind::ExecutionStart,
                         execution_id: Some(execution_id.clone()),
                         payload: TimelinePayload::UserLine(format!(
-                            "[seq={} ts={}] peer_execution_started id=`{execution_id}` agent=`{agent_id}` action=`{action_id}` mode={mode:?}",
-                            event.seq, event.created_at_unix_ms
+                            "[seq={} ts={ts}] peer_execution_started id=`{execution_id}` agent=`{agent_id}` action=`{action_id}` mode={mode:?}",
+                            event.seq
                         )),
                     }]
                 }
@@ -726,9 +716,8 @@ impl PromptEpoch {
                             kind: TimelineEntryKind::ExecutionProgress,
                             execution_id: Some(execution_id.clone()),
                             payload: TimelinePayload::UserLine(format!(
-                                "[seq={} ts={}] background_execution_updated id=`{execution_id}` status={} summary={:?}",
+                                "[seq={} ts={ts}] background_execution_updated id=`{execution_id}` status={} summary={:?}",
                                 event.seq,
-                                event.created_at_unix_ms,
                                 status.as_str(),
                                 summary
                             )),
@@ -740,9 +729,8 @@ impl PromptEpoch {
                         kind: TimelineEntryKind::ExecutionProgress,
                         execution_id: Some(execution_id.clone()),
                         payload: TimelinePayload::UserLine(format!(
-                            "[seq={} ts={}] peer_execution_updated id=`{execution_id}` status={} summary={:?}",
+                            "[seq={} ts={ts}] peer_execution_updated id=`{execution_id}` status={} summary={:?}",
                             event.seq,
-                            event.created_at_unix_ms,
                             status.as_str(),
                             summary
                         )),
@@ -779,9 +767,8 @@ impl PromptEpoch {
                         kind: TimelineEntryKind::ExecutionEnd,
                         execution_id: Some(execution_id.clone()),
                         payload: TimelinePayload::UserLine(format!(
-                            "[seq={} ts={}] peer_execution_finished id=`{execution_id}` agent=`{peer_id}` status={} summary={:?} (inspect with system__get_execution if needed)",
+                            "[seq={} ts={ts}] peer_execution_finished id=`{execution_id}` agent=`{peer_id}` status={} summary={:?} (inspect with history__get_execution if needed)",
                             event.seq,
-                            event.created_at_unix_ms,
                             status.as_str(),
                             summary
                         )),
@@ -820,9 +807,8 @@ impl PromptEpoch {
                         kind: TimelineEntryKind::ExecutionEnd,
                         execution_id: Some(execution_id.clone()),
                         payload: TimelinePayload::UserLine(format!(
-                            "[seq={} ts={}] background_execution_finished id=`{execution_id}` action=`{action_label}` status={}\n{output}",
+                            "[seq={} ts={ts}] background_execution_finished id=`{execution_id}` action=`{action_label}` status={}\n{output}",
                             event.seq,
-                            event.created_at_unix_ms,
                             status.as_str(),
                         )),
                     });
@@ -867,8 +853,8 @@ impl PromptEpoch {
                         kind: TimelineEntryKind::ExecutionEnd,
                         execution_id: Some(execution_id.clone()),
                         payload: TimelinePayload::UserLine(format!(
-                            "[seq={} ts={}] execution_canceled id=`{execution_id}` canceled_by=`{canceled_by}`",
-                            event.seq, event.created_at_unix_ms
+                            "[seq={} ts={ts}] execution_canceled id=`{execution_id}` canceled_by=`{canceled_by}`",
+                            event.seq
                         )),
                     }]
                 }
@@ -882,9 +868,8 @@ impl PromptEpoch {
                 };
                 let text = if let Some(sched) = schedule_map.get(schedule_id) {
                     format!(
-                        "[seq={} ts={}] [contract_delta: {kind_label}] id=`{}` target=`{}` spec={}:{} tz={} enabled={} instruction={:?}",
+                        "[seq={} ts={ts}] [contract_delta: {kind_label}] id=`{}` target=`{}` spec={}:{} tz={} enabled={} instruction={:?}",
                         event.seq,
-                        event.created_at_unix_ms,
                         sched.id,
                         sched.target_actor_id,
                         sched.spec_kind.as_str(),
@@ -895,8 +880,8 @@ impl PromptEpoch {
                     )
                 } else {
                     format!(
-                        "[seq={} ts={}] [contract_delta: {kind_label}] id=`{schedule_id}`",
-                        event.seq, event.created_at_unix_ms
+                        "[seq={} ts={ts}] [contract_delta: {kind_label}] id=`{schedule_id}`",
+                        event.seq
                     )
                 };
                 vec![TimelineEntry {
@@ -911,8 +896,8 @@ impl PromptEpoch {
                 kind: TimelineEntryKind::StructuralDelta,
                 execution_id: None,
                 payload: TimelinePayload::UserLine(format!(
-                    "[seq={} ts={}] [contract_delta: schedule_deleted] id=`{schedule_id}`",
-                    event.seq, event.created_at_unix_ms
+                    "[seq={} ts={ts}] [contract_delta: schedule_deleted] id=`{schedule_id}`",
+                    event.seq
                 )),
             }],
             RoomEventKind::ConfigRollback {
@@ -925,8 +910,8 @@ impl PromptEpoch {
                 kind: TimelineEntryKind::Conversation,
                 execution_id: None,
                 payload: TimelinePayload::UserLine(format!(
-                    "[seq={} ts={}] config_rollback rolled_back_gen={rolled_back_gen_id} restored_gen={restored_gen_id} reason={reason:?} diff={diff_summary:?}",
-                    event.seq, event.created_at_unix_ms
+                    "[seq={} ts={ts}] config_rollback rolled_back_gen={rolled_back_gen_id} restored_gen={restored_gen_id} reason={reason:?} diff={diff_summary:?}",
+                    event.seq
                 )),
             }],
             RoomEventKind::AgentCompacted { .. } => Vec::new(),
@@ -1230,7 +1215,7 @@ pub(crate) fn format_inline_execution_output(exec: &Execution) -> String {
                 let tail_len = payload.len().saturating_sub(tail_start);
                 let preview = truncate_utf8_head_tail(payload, head_bytes, tail_bytes);
                 format!(
-                    "[output truncated inline: showing first {head_end} + last {tail_len} of {} bytes; read omitted middle via system__read_execution_result(execution_id=\"{}\", offset={head_end}, limit=8192)]\n{preview}",
+                    "[output truncated inline: showing first {head_end} + last {tail_len} of {} bytes; read omitted middle via history__read_execution(execution_id=\"{}\", stream=\"result\", offset={head_end}, limit=8192)]\n{preview}",
                     payload.len(),
                     exec.id
                 )
@@ -1250,6 +1235,13 @@ pub(crate) fn format_inline_execution_output(exec: &Execution) -> String {
             exec.result_message
         )
     }
+}
+
+fn format_event_ts(unix_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(unix_ms).map_or_else(
+        || unix_ms.to_string(),
+        |dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1362,12 +1354,13 @@ fn build_stable_prefix(
     let content = format!(
         "## Fathom v2 Harness Contract\n\
          You operate inside a deterministic multi-actor room runtime.\n\
-         - Strict Tool-Only Turn Contract: Every turn MUST invoke one or more API tools (`room__post_message`, `room__pass`, `room__compact`, or domain/system actions). Plain-text output without a tool call is invalid and rejected.\n\
+         - Strict Tool-Only Turn Contract: Every turn MUST invoke one or more API tools (`room__post_message`, `room__pass`, `room__compact`, or domain actions). Plain-text output without a tool call is invalid and rejected.\n\
          - To speak in the room, call `room__post_message` (`content`, optional `in_reply_to: message_id`). Address or hand off to peers naturally with `@actor_id` inside `content`.\n\
          - If no reply or action is warranted (e.g., another peer handles it, nothing new on a scheduled check, or simple acknowledgment with no new action), call `room__pass`.\n\
          - When working history grows long or switching tasks, call `room__compact` (optional `focus`) to summarize older events cleanly.\n\
          - Workspace paths use `workspace://<alias>` or `workspace://<alias>/<subpath>`. Nested subdirectory `AGENTS.md` files inject automatically once when you access paths inside subdirectories.\n\
-         - Tool outputs above {INLINE_EXECUTION_OUTPUT_MAX_BYTES} bytes are truncated inline (tail-preserved for `shell__run`, head+tail for others); use `system__read_execution_result` with the exact suggested `offset` and `limit` (up to 11,776 bytes) to read omitted bytes without re-truncation. Long executions transition to background (`ExecutionUpdated`) and finish asynchronously.\n\n\
+         - Tool outputs above {INLINE_EXECUTION_OUTPUT_MAX_BYTES} bytes are truncated inline (tail-preserved for `shell__run`, head+tail for others); use `history__read_execution` (`stream=\"result\"` or `\"input\"`) with the exact suggested `offset` and `limit` (up to 11,776 bytes) to read omitted bytes without re-truncation. Long executions transition to background (`ExecutionUpdated`) and finish asynchronously.\n\
+         - When working history has been compacted, recall earlier verbatim messages or events on demand via `history__search_messages` and `history__read_events`.\n\n\
          ## Layer 1 — Global Harness Instructions (global_rev={})\n\
          {}\n\n\
          ## Layer 2 — Actor Identity (actor_id=`{}`, rev={own_actor_rev})\n\
@@ -1502,7 +1495,7 @@ mod tests {
 
         let page_chunk = "P".repeat(INLINE_EXECUTION_OUTPUT_MAX_BYTES - 64);
         let read_res = format_inline_execution_output(&make_exec(
-            "system__read_execution_result",
+            "history__read_execution",
             page_chunk.clone(),
         ));
         assert_eq!(read_res, page_chunk);

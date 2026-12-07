@@ -7,6 +7,7 @@ use fathom_protocol::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
+use super::sanitize_fts_query;
 use crate::config::ConfigSnapshot;
 use crate::error::AppError;
 use crate::util::{new_id, now_unix_ms};
@@ -591,20 +592,6 @@ pub fn eligible_stores_for_room(
         })
         .cloned()
         .collect()
-}
-
-fn sanitize_fts_query(raw: &str) -> Option<String> {
-    let terms = raw
-        .split_whitespace()
-        .map(str::trim)
-        .filter(|term| !term.is_empty())
-        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
-        .collect::<Vec<_>>();
-    if terms.is_empty() {
-        None
-    } else {
-        Some(terms.join(" "))
-    }
 }
 
 fn row_to_store(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<MemoryStore, AppError>> {
