@@ -640,6 +640,7 @@ async fn scenario_b_debounce_room_attention_gate_pass_and_mid_turn_arrival() {
                 "room__post_message",
                 json!({ "content": "Saw mid-turn follow-up" }),
             ), // turn 2 after mid-turn arrival
+            MockStep::pass(), // subsequent clean turn without transient mid-turn notice
         ],
     );
     mock.enqueue(
@@ -662,14 +663,16 @@ async fn scenario_b_debounce_room_attention_gate_pass_and_mid_turn_arrival() {
                 "router sliding window must retain prior context for short reply: {user_prompt}"
             );
             MockStep::text(r#"{"wake":["architect"]}"#)
-        } else if last_line.contains("Start slow turn") || last_line.contains("Mid-turn follow-up")
+        } else if last_line.contains("Start slow turn")
+            || last_line.contains("Mid-turn follow-up")
+            || last_line.contains("Post follow-up check")
         {
             MockStep::text(r#"{"wake":["architect"]}"#)
         } else {
             MockStep::text(r#"{"wake":[]}"#)
         }
     });
-    mock.enqueue("mock-router", vec![router_step; 8]);
+    mock.enqueue("mock-router", vec![router_step; 9]);
 
     let started = start_server(ServerOptions::new(
         dir.path().join("fathom.db"),
@@ -871,6 +874,46 @@ async fn scenario_b_debounce_room_attention_gate_pass_and_mid_turn_arrival() {
         )
     })
     .await;
+
+    let captured_arch = mock.captured_for("mock-architect");
+    let mid_turn_input = captured_arch[4]["input"]
+        .as_array()
+        .expect("follow-up input items array");
+    let last_item = mid_turn_input.last().expect("trailing turn notes item");
+    assert_eq!(last_item["role"], "user");
+    let last_text = last_item["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        last_text.contains("## Turn Notes")
+            && last_text.contains("Mid-turn arrival notice")
+            && last_text.contains("Mid-turn follow-up"),
+        "follow-up turn must warn about unseen mid-turn message in ## Turn Notes, got: {last_text}"
+    );
+    let fco_idx = mid_turn_input
+        .iter()
+        .rposition(|item| item["type"] == "function_call_output")
+        .expect("own post function_call_output must precede ## Turn Notes");
+    assert_eq!(fco_idx + 1, mid_turn_input.len() - 1);
+
+    // Subsequent turns must NOT retain the one-shot mid-turn notice in the append-only prefix.
+    control
+        .append_room_events(
+            &alice,
+            &room.id,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg_post_followup".into(),
+                content: "Post follow-up check".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("post follow-up check");
+    mock.wait_for_captured("mock-architect", 6, Duration::from_secs(5))
+        .await;
+    let next_turn_req = mock.captured_for("mock-architect")[5].to_string();
+    assert!(
+        !next_turn_req.contains("Mid-turn arrival notice"),
+        "mid-turn notice must be transient and omitted from subsequent turns: {next_turn_req}"
+    );
 
     let all_events = control
         .list_room_events(&admin, &room.id, 0, 1000)

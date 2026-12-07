@@ -26,7 +26,7 @@ use crate::capability_domain::{
 };
 use crate::control::ControlPlane;
 use crate::scheduler::ScheduledTurnOutcome;
-use crate::util::new_id;
+use crate::util::{new_id, truncate_utf8_preview};
 
 use super::runtime::RoomRuntimeConfig;
 
@@ -133,6 +133,7 @@ pub(super) fn spawn_runner(
             responses,
             config,
             epoch: None,
+            pending_mid_turn_window: None,
             cancel_map: cancel_map_for_task,
         };
         runner.run(rx, initial_last_seq, initial_wake).await;
@@ -149,6 +150,7 @@ struct ManagedAgentRunner {
     responses: ModelClient,
     config: RoomRuntimeConfig,
     epoch: Option<PromptEpoch>,
+    pending_mid_turn_window: Option<(u64, u64)>,
     cancel_map: Arc<Mutex<BTreeMap<ExecutionId, AbortHandle>>>,
 }
 
@@ -298,6 +300,7 @@ impl ManagedAgentRunner {
         let mut semantic_retries = 0usize;
         let mut overflow_retried = false;
         let mut self_compacts_this_turn = 0usize;
+        let mut mid_turn_notice: Option<String> = None;
         let mut transient_notes: Vec<String> = Vec::new();
         let mut summary = TurnSummary {
             last_seen_seq: self.epoch.as_ref().map_or(0, |e| e.last_seen_seq),
@@ -359,6 +362,9 @@ impl ManagedAgentRunner {
                 summary.failure_detail = Some(detail);
                 break;
             }
+            if let Some((seen_seq, own_seq)) = self.pending_mid_turn_window.take() {
+                mid_turn_notice = self.build_mid_turn_arrival_notice(seen_seq, own_seq);
+            }
 
             if self
                 .epoch
@@ -377,8 +383,15 @@ impl ManagedAgentRunner {
             }
 
             let epoch_ref = self.epoch.as_ref().expect("epoch initialized above");
+            let prompt_seen_seq = epoch_ref.last_seen_seq;
             let rendered_bytes = epoch_ref.rendered_bytes();
-            let prompt_items = epoch_ref.render_items(scheduled_prompt, &transient_notes);
+            let mut step_notes =
+                Vec::with_capacity(transient_notes.len() + usize::from(mid_turn_notice.is_some()));
+            if let Some(notice) = mid_turn_notice.as_deref() {
+                step_notes.push(notice.to_string());
+            }
+            step_notes.extend(transient_notes.iter().cloned());
+            let prompt_items = epoch_ref.render_items(scheduled_prompt, &step_notes);
             let tools = self
                 .registry
                 .tool_definitions_for_domains(&managed_agent.capability_domains);
@@ -495,6 +508,7 @@ impl ManagedAgentRunner {
                 break;
             }
 
+            mid_turn_notice = None;
             let workspaces: BTreeMap<String, PathBuf> = self
                 .control
                 .list_room_workspace_roots(&self.room_id)
@@ -751,9 +765,15 @@ impl ManagedAgentRunner {
                         .append_room_events(&self.actor_id, &self.room_id, current_room_events)
                         .await
                     {
-                        Ok(_) => {
+                        Ok(committed) => {
                             posted_message = true;
                             summary.posted_messages += count;
+                            if let Some(own_post_seq) = committed.last().map(|ev| ev.seq)
+                                && own_post_seq > prompt_seen_seq.saturating_add(1)
+                            {
+                                self.pending_mid_turn_window =
+                                    Some((prompt_seen_seq, own_post_seq));
+                            }
                         }
                         Err(err) => {
                             validation_errors
@@ -1052,6 +1072,38 @@ impl ManagedAgentRunner {
                 handle.abort();
             }
         }
+    }
+
+    fn build_mid_turn_arrival_notice(
+        &self,
+        prompt_seen_seq: u64,
+        own_post_seq: u64,
+    ) -> Option<String> {
+        let events = self
+            .control
+            .list_room_events_internal(&self.room_id, prompt_seen_seq, 64)
+            .ok()?;
+        let lines: Vec<String> = events
+            .into_iter()
+            .filter(|ev| ev.seq < own_post_seq && ev.actor_id != self.actor_id)
+            .filter_map(|ev| match ev.kind {
+                RoomEventKind::MessagePosted { content, .. } => Some(format!(
+                    "- [seq={}] from `@{}`: {}",
+                    ev.seq,
+                    ev.actor_id,
+                    truncate_utf8_preview(content.trim(), 240)
+                )),
+                _ => None,
+            })
+            .take(8)
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "Mid-turn arrival notice: while you were composing your previous message (seq={own_post_seq}), the following message(s) arrived before seq={own_post_seq} and were NOT visible to you when you wrote seq={own_post_seq}:\n{}\nThey appear earlier in the transcript only because of global room seq ordering. Address them now if seq={own_post_seq} did not already cover them, or call `room__pass` if no further response is needed.",
+            lines.join("\n")
+        ))
     }
 }
 

@@ -469,11 +469,8 @@ impl PromptEpoch {
         if !transient_notes.is_empty() {
             items.push(PromptItem::Message {
                 role: "user".to_string(),
-                label: "turn_feedback".to_string(),
-                content: format!(
-                    "## Turn Validation Feedback\n{}",
-                    transient_notes.join("\n")
-                ),
+                label: "turn_notes".to_string(),
+                content: format!("## Turn Notes\n{}", transient_notes.join("\n")),
             });
         }
 
