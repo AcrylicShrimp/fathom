@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use fathom_protocol::{
     ActorId, CreateMemoryStoreRequest, MemoryArchiveHit, MemoryCuratedEntry, MemoryId,
     MemoryInboxItem, MemoryReaders, MemoryStore, Room, RoomId, RoomVisibilityRule,
+    SYSTEM_FRICTION_MEMORY_ID, UpdateMemoryStoreRequest,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
@@ -50,6 +51,7 @@ pub fn create_memory_store(
             "memory store max_entries and max_bytes must be > 0".to_string(),
         ));
     }
+    validate_store_rules(&req.readers, &req.room_condition)?;
     let now = now_unix_ms();
     let readers_json = serde_json::to_string(&req.readers)?;
     let condition_json = serde_json::to_string(&req.room_condition)?;
@@ -122,6 +124,172 @@ pub fn get_memory_store(conn: &Connection, memory_id: &MemoryId) -> Result<Memor
     )
     .optional()?
     .ok_or_else(|| AppError::NotFound(format!("memory store `{memory_id}` not found")))?
+}
+
+pub fn update_memory_store(
+    conn: &mut Connection,
+    memory_id: &MemoryId,
+    req: UpdateMemoryStoreRequest,
+) -> Result<(MemoryStore, BTreeMap<MemoryId, u64>), AppError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = tx
+        .query_row(
+            "SELECT id, name, purpose, readers_json, room_condition_json, max_entries, max_bytes, created_at_ms
+             FROM memory_stores WHERE id = ?1",
+            params![memory_id.as_str()],
+            row_to_store,
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound(format!("memory store `{memory_id}` not found")))??;
+
+    let name = match req.name {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(AppError::BadRequest(
+                    "memory store name must not be empty".to_string(),
+                ));
+            }
+            trimmed
+        }
+        None => existing.name,
+    };
+    let purpose = req.purpose.unwrap_or(existing.purpose);
+    let readers = req.readers.unwrap_or(existing.readers);
+    let room_condition = req.room_condition.unwrap_or(existing.room_condition);
+    let max_entries = req.max_entries.unwrap_or(existing.max_entries);
+    let max_bytes = req.max_bytes.unwrap_or(existing.max_bytes);
+
+    if max_entries == 0 || max_bytes == 0 {
+        return Err(AppError::BadRequest(
+            "memory store max_entries and max_bytes must be > 0".to_string(),
+        ));
+    }
+    validate_store_rules(&readers, &room_condition)?;
+
+    let (cur_entries, cur_bytes) = {
+        let mut stmt =
+            tx.prepare("SELECT entry_key, content FROM memory_curated WHERE memory_id = ?1")?;
+        let rows = stmt.query_map(params![memory_id.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for row in rows {
+            let (entry_key, content) = row?;
+            count += 1;
+            bytes += entry_key.len() + content.len();
+        }
+        (count, bytes)
+    };
+    if cur_entries > max_entries {
+        return Err(AppError::BadRequest(format!(
+            "memory store `{memory_id}` currently has {cur_entries} curated entries exceeding new max_entries ({max_entries})"
+        )));
+    }
+    if cur_bytes > max_bytes {
+        return Err(AppError::BadRequest(format!(
+            "memory store `{memory_id}` currently uses {cur_bytes} curated bytes exceeding new max_bytes ({max_bytes})"
+        )));
+    }
+
+    let readers_json = serde_json::to_string(&readers)?;
+    let condition_json = serde_json::to_string(&room_condition)?;
+    tx.execute(
+        "UPDATE memory_stores
+         SET name = ?1, purpose = ?2, readers_json = ?3, room_condition_json = ?4,
+             max_entries = ?5, max_bytes = ?6, revision = revision + 1
+         WHERE id = ?7",
+        params![
+            name,
+            purpose,
+            readers_json,
+            condition_json,
+            max_entries as i64,
+            max_bytes as i64,
+            memory_id.as_str()
+        ],
+    )?;
+
+    let revs = list_memory_revs_tx(&tx)?;
+    tx.commit()?;
+    Ok((
+        MemoryStore {
+            id: existing.id,
+            name,
+            purpose,
+            readers,
+            room_condition,
+            max_entries,
+            max_bytes,
+            created_at_unix_ms: existing.created_at_unix_ms,
+        },
+        revs,
+    ))
+}
+
+pub fn delete_memory_store(
+    conn: &mut Connection,
+    memory_id: &MemoryId,
+) -> Result<BTreeMap<MemoryId, u64>, AppError> {
+    if memory_id.as_str() == SYSTEM_FRICTION_MEMORY_ID {
+        return Err(AppError::BadRequest(format!(
+            "system friction memory store `{SYSTEM_FRICTION_MEMORY_ID}` cannot be deleted"
+        )));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "DELETE FROM memory_archive_fts WHERE memory_id = ?1",
+        params![memory_id.as_str()],
+    )?;
+    let deleted = tx.execute(
+        "DELETE FROM memory_stores WHERE id = ?1",
+        params![memory_id.as_str()],
+    )?;
+    if deleted == 0 {
+        return Err(AppError::NotFound(format!(
+            "memory store `{memory_id}` not found"
+        )));
+    }
+    let revs = list_memory_revs_tx(&tx)?;
+    tx.commit()?;
+    Ok(revs)
+}
+
+fn validate_store_rules(
+    readers: &MemoryReaders,
+    condition: &RoomVisibilityRule,
+) -> Result<(), AppError> {
+    if let MemoryReaders::Actors(actors) = readers
+        && actors.iter().any(|actor| actor.as_str().trim().is_empty())
+    {
+        return Err(AppError::BadRequest(
+            "memory store readers.actors entries must not be empty".to_string(),
+        ));
+    }
+    match condition {
+        RoomVisibilityRule::Always => {}
+        RoomVisibilityRule::WhenParticipantPresent { actor_id }
+        | RoomVisibilityRule::OnlyWhenSoleExternalActor { actor_id } => {
+            if actor_id.as_str().trim().is_empty() {
+                return Err(AppError::BadRequest(
+                    "memory store room_condition.actor_id must not be empty".to_string(),
+                ));
+            }
+        }
+        RoomVisibilityRule::OnlyInRooms { room_ids } => {
+            if room_ids.is_empty()
+                || room_ids
+                    .iter()
+                    .any(|room_id| room_id.as_str().trim().is_empty())
+            {
+                return Err(AppError::BadRequest(
+                    "memory store room_condition.room_ids must contain at least one non-empty room_id".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn list_memory_revs_tx(tx: &Transaction<'_>) -> Result<BTreeMap<MemoryId, u64>, AppError> {
@@ -587,7 +755,7 @@ pub fn eligible_stores_for_room(
                 RoomVisibilityRule::OnlyWhenSoleExternalActor { actor_id } => {
                     external_actors.len() == 1 && external_actors.contains(actor_id)
                 }
-                RoomVisibilityRule::OnlyInRoom { room_id } => &room.id == room_id,
+                RoomVisibilityRule::OnlyInRooms { room_ids } => room_ids.contains(&room.id),
             }
         })
         .cloned()

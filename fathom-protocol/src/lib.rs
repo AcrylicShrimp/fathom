@@ -32,7 +32,8 @@ pub use memory::{
     AppendMemoryInboxRequest, ArchiveMemoryInboxRequest, ArchiveMemoryInboxResponse,
     CreateMemoryStoreRequest, ListMemoryCuratedResponse, ListMemoryInboxResponse,
     ListMemoryStoresResponse, MemoryArchiveHit, MemoryCuratedEntry, MemoryInboxItem, MemoryReaders,
-    MemoryStore, RoomVisibilityRule, SearchMemoryResponse, UpsertMemoryCuratedRequest,
+    MemoryStore, RoomVisibilityRule, SearchMemoryResponse, UpdateMemoryStoreRequest,
+    UpsertMemoryCuratedRequest,
 };
 pub use room::{
     AppendRoomEventsRequest, AppendRoomEventsResponse, CompactRoomRequest, CompactRoomResponse,

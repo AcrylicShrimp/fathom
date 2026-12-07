@@ -128,6 +128,10 @@ pub fn build_router(control: ControlPlane) -> Router {
             get(memory::list_stores).post(memory::create_store),
         )
         .route(
+            "/v1/memory/stores/{memory_id}",
+            axum::routing::patch(memory::update_store).delete(memory::delete_store),
+        )
+        .route(
             "/v1/memory/inbox",
             get(memory::list_inbox).post(memory::append_inbox),
         )

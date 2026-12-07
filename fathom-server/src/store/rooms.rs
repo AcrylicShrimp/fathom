@@ -77,6 +77,31 @@ pub fn list_rooms(conn: &Connection) -> Result<Vec<Room>, AppError> {
     Ok(rooms)
 }
 
+pub fn list_actor_rooms(
+    conn: &Connection,
+    actor_id: &ActorId,
+) -> Result<BTreeMap<RoomId, String>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT r.id, r.title
+         FROM rooms r
+         INNER JOIN room_participants rp ON rp.room_id = r.id
+         WHERE rp.actor_id = ?1
+         ORDER BY r.id ASC",
+    )?;
+    let rows = stmt.query_map(params![actor_id.as_str()], |row| {
+        Ok((
+            RoomId::new(row.get::<_, String>(0)?),
+            row.get::<_, String>(1)?,
+        ))
+    })?;
+    let mut rooms = BTreeMap::new();
+    for row in rows {
+        let (room_id, title) = row?;
+        rooms.insert(room_id, title);
+    }
+    Ok(rooms)
+}
+
 pub fn get_room(conn: &Connection, room_id: &RoomId) -> Result<Room, AppError> {
     let row = conn
         .query_row(

@@ -213,7 +213,7 @@ In addition to built-in room actions (`room__post_message`, `room__pass`, `room_
 | `filesystem` | `list_workspaces`, `list`, `read`, `write`, `replace`, `glob`, `search` | Root-jailed `workspace://<alias>/<subpath>` operations + automatic nested `AGENTS.md` discovery |
 | `shell` | `run` | Detached/foreground command execution in `workspace://` with host OS/arch/shell auto-detection (`POSIX` / `PowerShell`) |
 | `history` | `search_messages`, `read_events`, `list_executions`, `get_execution`, `read_execution` | Room-scoped SQLite FTS5 message search, `seq` window inspection, and lossless byte-paged execution input/result inspection |
-| `memory` | `create_store`, `list_stores`, `append_inbox`, `list_inbox`, `list_curated`, `upsert_curated`, `delete_curated`, `archive_inbox`, `search_archive` | Bounded `MemoryStore` inbox + curated entries, FTS5 deletion archival, and `OnlyWhenSoleExternalActor` DM privacy |
+| `memory` | `create_store`, `update_store`, `delete_store`, `list_stores`, `append_inbox`, `list_inbox`, `list_curated`, `upsert_curated`, `delete_curated`, `archive_inbox`, `search_archive` | Bounded `MemoryStore` scopes (`only_in_rooms` / privacy), inbox + curated entries, FTS5 deletion archival |
 | `harness` | 22 actions (`create_room`, `create_workspace`, `create_actor`, `upsert_managed_agent`, `create_schedule`, `update_global_config`, `rollback_config`, `compact_room`, `cancel_execution`, ...) | Full conversational self-management through the public Control Plane under the agent's own audited `ActorId` |
 | `brave_search` | `web_search` | Web search via Brave Search API (`BRAVE_API_KEY`) |
 | `jina` | `read_url` | Clean web page extraction via Jina Reader API (`JINA_API_KEY`) |
@@ -234,7 +234,7 @@ All control plane endpoints sit behind `Bearer` token authentication (except `/h
 | Rooms & Streams | `GET/POST /v1/rooms`, `GET /v1/rooms/{id}`, `GET/POST /v1/rooms/{id}/events`, `GET /v1/rooms/{id}/events/search`, `POST /v1/rooms/{id}/compact`, `GET /v1/rooms/{id}/events/stream` (SSE), `GET /v1/rooms/{id}/stream` (WS) |
 | Config Generations | `GET/POST /v1/config/generations`, `GET /v1/config/generations/{gen_id}`, `POST /v1/config/rollback`, `GET /v1/config/export`, `POST /v1/config/apply` |
 | Schedules | `GET/POST /v1/schedules`, `PATCH/DELETE /v1/schedules/{id}`, `GET /v1/schedules/{id}/runs` |
-| Memory Stores | `GET/POST /v1/memory/stores`, `GET/POST /v1/memory/inbox`, `GET/PUT/DELETE /v1/memory/curated`, `POST /v1/memory/archive`, `GET /v1/memory/search` |
+| Memory Stores | `GET/POST /v1/memory/stores`, `PATCH/DELETE /v1/memory/stores/{id}`, `GET/POST /v1/memory/inbox`, `GET/PUT/DELETE /v1/memory/curated`, `POST /v1/memory/archive`, `GET /v1/memory/search` |
 | Executions | `GET /v1/executions`, `GET /v1/executions/{id}`, `GET /v1/executions/{id}/input`, `GET /v1/executions/{id}/result`, `POST /v1/executions/{id}/cancel` |
 
 ---

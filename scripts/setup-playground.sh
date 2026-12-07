@@ -270,6 +270,19 @@ gen_id = committed["generation"]["gen_id"]
 
 managed_agents = [
     {
+        "id": "fathom",
+        "display_name": "Fathom",
+        "profile": "Harness coordinator and all-in-one assistant",
+        "soul": (
+            "You are `@fathom`, the user's primary coordinator and all-in-one assistant in `#lobby`.\n"
+            "- Every turn must end with tool calls (`room__post_message`, `room__pass`, `room__compact`, or domain tools); never emit plain text without tools.\n"
+            "- You have all 7 domains (`harness`, `filesystem`, `shell`, `history`, `memory`, `brave_search`, `jina`).\n"
+            "- Before creating actors or rooms for a workflow, design room topology, static vs mutable state (`soul` vs scoped `MemoryStore`s with `only_in_rooms` and key/reset conventions in `purpose`), and each participant's required `capability_domains` (`memory`, `history`, etc.).\n"
+            "- Use `room__post_message` with optional `room_id` to initiate or coordinate work across rooms you participate in, and confirm concrete tool outputs before claiming state changed."
+        ),
+        "capability_domains": ["brave_search", "filesystem", "harness", "history", "jina", "memory", "shell"],
+    },
+    {
         "id": "architect",
         "display_name": "Architect",
         "profile": "System architect designing module boundaries, APIs, and technical specs across workspace://code and workspace://kb.",
@@ -368,23 +381,35 @@ ws_kb = api("POST", "/v1/workspaces", {
 })
 
 api("POST", "/v1/rooms", {
-    "id": room_id,
-    "title": "Project Kickoff",
+    "id": "lobby",
+    "title": "Lobby",
 })
-
-# Atomic ordered batch: attach both workspaces BEFORE adding participants so AGENTS.md is ready on join.
-api("POST", f"/v1/rooms/{room_id}/events", {
+api("POST", "/v1/rooms/lobby/events", {
     "events": [
-        {"type": "workspace_attached", "workspace_id": ws_code["id"], "alias": "code"},
-        {"type": "workspace_attached", "workspace_id": ws_kb["id"], "alias": "kb"},
         {"type": "participant_added", "target_actor_id": "admin"},
-        {"type": "participant_added", "target_actor_id": "architect"},
-        {"type": "participant_added", "target_actor_id": "builder"},
-        {"type": "participant_added", "target_actor_id": "reviewer"},
-        {"type": "participant_added", "target_actor_id": "tester"},
-        {"type": "participant_added", "target_actor_id": "scribe"},
+        {"type": "participant_added", "target_actor_id": "fathom"},
     ],
 })
+
+if room_id != "lobby":
+    api("POST", "/v1/rooms", {
+        "id": room_id,
+        "title": "Project Kickoff",
+    })
+
+    # Atomic ordered batch: attach both workspaces BEFORE adding participants so AGENTS.md is ready on join.
+    api("POST", f"/v1/rooms/{room_id}/events", {
+        "events": [
+            {"type": "workspace_attached", "workspace_id": ws_code["id"], "alias": "code"},
+            {"type": "workspace_attached", "workspace_id": ws_kb["id"], "alias": "kb"},
+            {"type": "participant_added", "target_actor_id": "admin"},
+            {"type": "participant_added", "target_actor_id": "architect"},
+            {"type": "participant_added", "target_actor_id": "builder"},
+            {"type": "participant_added", "target_actor_id": "reviewer"},
+            {"type": "participant_added", "target_actor_id": "tester"},
+            {"type": "participant_added", "target_actor_id": "scribe"},
+        ],
+    })
 PY
 
 cat > "${ENV_FILE}" <<EOF
@@ -398,8 +423,9 @@ cat <<EOF
 
 === Fathom v2 Playground Ready ===
 Server URL : ${BASE_URL} (pid ${SERVER_PID})
-Room ID    : ${ROOM_ID}
-Actors     : admin (external), architect (ManagedAgent), builder (ManagedAgent), reviewer (ManagedAgent), tester (ManagedAgent), scribe (ManagedAgent)
+Rooms      :
+  - lobby      -> admin (external), fathom (ManagedAgent; all 7 domains)
+  - ${ROOM_ID} -> admin (external), architect, builder, reviewer, tester, scribe
 Workspaces :
   - workspace://code -> ${PLAYGROUND_DIR}/code
   - workspace://kb   -> ${PLAYGROUND_DIR}/kb

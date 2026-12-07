@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
@@ -15,8 +16,9 @@ use fathom_protocol::{
     MeResponse, MemoryArchiveHit, MemoryCuratedEntry, MemoryId, MemoryInboxItem, MemoryStore,
     Project, ProjectId, RollbackConfigRequest, Room, RoomEvent, RoomEventKind, RoomId,
     RoomMessageSearchHit, SYSTEM_FRICTION_MEMORY_ID, Schedule, ScheduleId, ScheduleRun,
-    ScheduleRunOutcome, TokenId, UpdateActorRequest, UpdateScheduleRequest,
-    UpsertManagedAgentRequest, UpsertMemoryCuratedRequest, Workspace, WorkspaceId,
+    ScheduleRunOutcome, TokenId, UpdateActorRequest, UpdateMemoryStoreRequest,
+    UpdateScheduleRequest, UpsertManagedAgentRequest, UpsertMemoryCuratedRequest, Workspace,
+    WorkspaceId,
 };
 use serde_json::json;
 use tokio::sync::{Notify, RwLock, broadcast, mpsc, oneshot};
@@ -74,6 +76,7 @@ pub struct ControlPlane {
     snapshot: Arc<ArcSwap<ConfigSnapshot>>,
     config_commit_lock: Arc<Mutex<()>>,
     room_channels: Arc<RwLock<BTreeMap<RoomId, broadcast::Sender<RoomEvent>>>>,
+    room_membership_rev: Arc<AtomicU64>,
     runtime_tx: Arc<OnceLock<mpsc::UnboundedSender<RuntimeSignal>>>,
     scheduler_notify: Arc<Notify>,
 }
@@ -94,6 +97,7 @@ impl ControlPlane {
                 snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
                 config_commit_lock: Arc::new(Mutex::new(())),
                 room_channels: Arc::new(RwLock::new(BTreeMap::new())),
+                room_membership_rev: Arc::new(AtomicU64::new(1)),
                 runtime_tx: Arc::new(OnceLock::new()),
                 scheduler_notify: Arc::new(Notify::new()),
             },
@@ -103,6 +107,22 @@ impl ControlPlane {
 
     pub fn attach_runtime_sender(&self, tx: mpsc::UnboundedSender<RuntimeSignal>) {
         let _ = self.runtime_tx.set(tx);
+    }
+
+    pub fn room_membership_rev(&self) -> u64 {
+        self.room_membership_rev.load(Ordering::Acquire)
+    }
+
+    pub fn list_other_joined_rooms(
+        &self,
+        actor_id: &ActorId,
+        current_room_id: &RoomId,
+    ) -> Result<BTreeMap<RoomId, String>, AppError> {
+        let mut rooms = self
+            .store
+            .with_conn(|conn| store_rooms::list_actor_rooms(conn, actor_id))?;
+        rooms.remove(current_room_id);
+        Ok(rooms)
     }
 
     pub fn scheduler_notify(&self) -> Arc<Notify> {
@@ -599,6 +619,16 @@ impl ControlPlane {
         let events = self
             .store
             .with_conn(|conn| store_rooms::append_room_events(conn, room_id, caller, kinds))?;
+        if events.iter().any(|ev| {
+            matches!(
+                ev.kind,
+                RoomEventKind::ParticipantAdded { .. }
+                    | RoomEventKind::ParticipantRemoved { .. }
+                    | RoomEventKind::RoomMetadataUpdated { .. }
+            )
+        }) {
+            self.room_membership_rev.fetch_add(1, Ordering::Release);
+        }
         self.broadcast_room_events(room_id, &events).await;
         Ok(events)
     }
@@ -911,6 +941,41 @@ impl ControlPlane {
         self.authorize(caller, "memory.stores.list", None)?;
         self.store
             .with_conn(|conn| store_memory::list_memory_stores(conn))
+    }
+
+    pub fn update_memory_store(
+        &self,
+        caller: &ActorId,
+        memory_id: &MemoryId,
+        req: UpdateMemoryStoreRequest,
+    ) -> Result<MemoryStore, AppError> {
+        self.authorize(caller, "memory.stores.update", Some(memory_id.as_str()))?;
+        let _guard = self
+            .config_commit_lock
+            .lock()
+            .map_err(|_| AppError::Internal("config commit lock poisoned".to_string()))?;
+        let (store, revs) = self
+            .store
+            .with_conn(|conn| store_memory::update_memory_store(conn, memory_id, req))?;
+        self.refresh_memory_revs(revs);
+        Ok(store)
+    }
+
+    pub fn delete_memory_store(
+        &self,
+        caller: &ActorId,
+        memory_id: &MemoryId,
+    ) -> Result<(), AppError> {
+        self.authorize(caller, "memory.stores.delete", Some(memory_id.as_str()))?;
+        let _guard = self
+            .config_commit_lock
+            .lock()
+            .map_err(|_| AppError::Internal("config commit lock poisoned".to_string()))?;
+        let revs = self
+            .store
+            .with_conn(|conn| store_memory::delete_memory_store(conn, memory_id))?;
+        self.refresh_memory_revs(revs);
+        Ok(())
     }
 
     pub fn append_memory_inbox(

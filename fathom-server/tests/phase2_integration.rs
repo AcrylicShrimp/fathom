@@ -3686,3 +3686,261 @@ async fn room_attention_gate_skips_single_agent_handles_empty_wake_and_falls_bac
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn cross_room_post_message_routes_to_joined_room_without_leaking_and_rejects_unjoined() {
+    let dir = tempdir().expect("tempdir");
+    let (mock_url, mock) = MockResponsesServer::start().await;
+
+    let started = start_server(ServerOptions::new(
+        dir.path().join("fathom.db"),
+        "127.0.0.1:0".parse().expect("addr"),
+    ))
+    .await
+    .expect("start server");
+    let control = started.control.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = started.run().await;
+    });
+
+    configure_mock_models(
+        &control,
+        &mock_url,
+        &[
+            ("coord-profile", "coord-model"),
+            ("peer-b-profile", "peer-b-model"),
+        ],
+    )
+    .await;
+
+    let admin = ActorId::new("admin");
+    let alice = ActorId::new("alice");
+    let coordinator = ActorId::new("coordinator");
+    let peer_b = ActorId::new("peer_b");
+
+    control
+        .create_actor(
+            &admin,
+            CreateActorRequest {
+                parent_gen_id: control.snapshot().gen_id,
+                reason: "add alice".to_string(),
+                id: alice.clone(),
+                display_name: "Alice".to_string(),
+                profile: "Requester".to_string(),
+                debounce_ms: 0,
+                disabled: false,
+                managed_agent: None,
+            },
+        )
+        .expect("alice");
+    control
+        .create_actor(
+            &admin,
+            CreateActorRequest {
+                parent_gen_id: control.snapshot().gen_id,
+                reason: "add coordinator".to_string(),
+                id: coordinator.clone(),
+                display_name: "Coordinator".to_string(),
+                profile: "Multi-room coordinator".to_string(),
+                debounce_ms: 0,
+                disabled: false,
+                managed_agent: Some(UpsertManagedAgentInput {
+                    soul: "Coordinate rooms cleanly.".to_string(),
+                    model_profile_id: Some("coord-profile".to_string()),
+                    capability_domains: std::collections::BTreeSet::new(),
+                }),
+            },
+        )
+        .expect("coordinator");
+    control
+        .create_actor(
+            &admin,
+            CreateActorRequest {
+                parent_gen_id: control.snapshot().gen_id,
+                reason: "add peer_b".to_string(),
+                id: peer_b.clone(),
+                display_name: "Peer B".to_string(),
+                profile: "DM peer".to_string(),
+                debounce_ms: 0,
+                disabled: false,
+                managed_agent: Some(UpsertManagedAgentInput {
+                    soul: "Respond in room-b.".to_string(),
+                    model_profile_id: Some("peer-b-profile".to_string()),
+                    capability_domains: std::collections::BTreeSet::new(),
+                }),
+            },
+        )
+        .expect("peer_b");
+
+    let room_a = control
+        .create_room(
+            &admin,
+            CreateRoomRequest {
+                id: Some(RoomId::new("room-a")),
+                title: "Origin Room".to_string(),
+            },
+        )
+        .expect("room-a");
+    let room_b = control
+        .create_room(
+            &admin,
+            CreateRoomRequest {
+                id: Some(RoomId::new("room-b")),
+                title: "Target DM".to_string(),
+            },
+        )
+        .expect("room-b");
+    let room_c = control
+        .create_room(
+            &admin,
+            CreateRoomRequest {
+                id: Some(RoomId::new("room-c")),
+                title: "Restricted Room".to_string(),
+            },
+        )
+        .expect("room-c");
+
+    control
+        .append_room_events(
+            &admin,
+            &room_a.id,
+            vec![
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: alice.clone(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: coordinator.clone(),
+                },
+            ],
+        )
+        .await
+        .expect("setup room-a");
+    control
+        .append_room_events(
+            &admin,
+            &room_b.id,
+            vec![
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: coordinator.clone(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: peer_b.clone(),
+                },
+            ],
+        )
+        .await
+        .expect("setup room-b");
+    control
+        .append_room_events(
+            &admin,
+            &room_c.id,
+            vec![
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: alice.clone(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: peer_b.clone(),
+                },
+            ],
+        )
+        .await
+        .expect("setup room-c");
+
+    // Settle initial join turns (coordinator in room-a & room-b, peer_b in room-b & room-c).
+    mock.wait_for_captured("coord-model", 2, Duration::from_secs(3))
+        .await;
+    mock.wait_for_captured("peer-b-model", 2, Duration::from_secs(3))
+        .await;
+
+    // 1) First attempt tries unjoined `room-c` -> rejected with semantic retry.
+    // 2) Retry posts directly to joined `room-b` -> delivers to room-b without leaking into room-a.
+    mock.enqueue(
+        "coord-model",
+        vec![
+            MockStep::tool(
+                "room__post_message",
+                json!({
+                    "room_id": "room-c",
+                    "content": "FORBIDDEN_CROSS_POST",
+                }),
+            ),
+            MockStep::tool(
+                "room__post_message",
+                json!({
+                    "room_id": "room-b",
+                    "content": "SECRET_CROSS_ROOM_HELLO @peer_b",
+                }),
+            ),
+        ],
+    );
+    mock.enqueue(
+        "peer-b-model",
+        vec![MockStep::tool(
+            "room__post_message",
+            json!({ "content": "Peer B received secret in room-b" }),
+        )],
+    );
+
+    control
+        .append_room_events(
+            &alice,
+            &room_a.id,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-cross-1".into(),
+                content: "Send private note to @peer_b in room-b".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("trigger room-a");
+
+    wait_for_event(&control, &room_b.id, Duration::from_secs(5), |ev| {
+        matches!(
+            &ev.kind,
+            RoomEventKind::MessagePosted { content, .. }
+                if ev.actor_id == peer_b && content == "Peer B received secret in room-b"
+        )
+    })
+    .await;
+
+    let room_a_events = control
+        .list_room_events(&admin, &room_a.id, 0, 100)
+        .expect("room_a events");
+    assert!(!room_a_events.iter().any(|ev| {
+        matches!(&ev.kind, RoomEventKind::MessagePosted { content, .. } if content.contains("SECRET_CROSS_ROOM_HELLO"))
+    }));
+    assert!(
+        !room_a_events
+            .iter()
+            .any(|ev| { matches!(&ev.kind, RoomEventKind::ExecutionStarted { .. }) })
+    );
+    assert!(
+        control
+            .list_executions(&admin, Some(&room_a.id))
+            .expect("room_a executions")
+            .is_empty(),
+        "built-in room__post_message cross-room send must not leave execution logs in origin room"
+    );
+
+    let room_b_events = control
+        .list_room_events(&admin, &room_b.id, 0, 100)
+        .expect("room_b events");
+    assert!(room_b_events.iter().any(|ev| {
+        matches!(
+            &ev.kind,
+            RoomEventKind::MessagePosted { content, .. }
+                if ev.actor_id == coordinator && content == "SECRET_CROSS_ROOM_HELLO @peer_b"
+        )
+    }));
+
+    let room_c_events = control
+        .list_room_events(&admin, &room_c.id, 0, 100)
+        .expect("room_c events");
+    assert!(
+        !room_c_events
+            .iter()
+            .any(|ev| { matches!(&ev.kind, RoomEventKind::MessagePosted { .. }) })
+    );
+
+    server_task.abort();
+}

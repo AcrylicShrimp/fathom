@@ -1,11 +1,11 @@
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use fathom_protocol::{
     AppendMemoryInboxRequest, ArchiveMemoryInboxRequest, ArchiveMemoryInboxResponse,
     CreateMemoryStoreRequest, ListMemoryCuratedResponse, ListMemoryInboxResponse,
     ListMemoryStoresResponse, MemoryCuratedEntry, MemoryId, MemoryInboxItem, MemoryStore,
-    SearchMemoryResponse, UpsertMemoryCuratedRequest,
+    SearchMemoryResponse, UpdateMemoryStoreRequest, UpsertMemoryCuratedRequest,
 };
 use serde::Deserialize;
 
@@ -58,6 +58,27 @@ pub async fn list_stores(
 ) -> Result<Json<ListMemoryStoresResponse>, AppError> {
     let stores = control.list_memory_stores(&caller)?;
     Ok(Json(ListMemoryStoresResponse { stores }))
+}
+
+pub async fn update_store(
+    State(control): State<ControlPlane>,
+    AuthenticatedActor(caller): AuthenticatedActor,
+    Path(memory_id): Path<String>,
+    Json(req): Json<UpdateMemoryStoreRequest>,
+) -> Result<Json<MemoryStore>, AppError> {
+    let memory_id = MemoryId::new(memory_id);
+    let store = control.update_memory_store(&caller, &memory_id, req)?;
+    Ok(Json(store))
+}
+
+pub async fn delete_store(
+    State(control): State<ControlPlane>,
+    AuthenticatedActor(caller): AuthenticatedActor,
+    Path(memory_id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let memory_id = MemoryId::new(memory_id);
+    control.delete_memory_store(&caller, &memory_id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn append_inbox(

@@ -8,7 +8,7 @@ use fathom_capability_domain::{
 use fathom_protocol::{
     ActorId, AppendMemoryInboxRequest, ArchiveMemoryInboxRequest, CreateMemoryStoreRequest,
     MemoryArchiveHit, MemoryId, MemoryReaders, RoomId, RoomVisibilityRule, SYSTEM_ROOM_ID,
-    UpsertMemoryCuratedRequest,
+    UpdateMemoryStoreRequest, UpsertMemoryCuratedRequest,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ const MEMORY_UPSERT_CURATED_KEY: CapabilityActionKey = CapabilityActionKey(5);
 const MEMORY_DELETE_CURATED_KEY: CapabilityActionKey = CapabilityActionKey(6);
 const MEMORY_ARCHIVE_INBOX_KEY: CapabilityActionKey = CapabilityActionKey(7);
 const MEMORY_SEARCH_ARCHIVE_KEY: CapabilityActionKey = CapabilityActionKey(8);
+const MEMORY_UPDATE_STORE_KEY: CapabilityActionKey = CapabilityActionKey(9);
+const MEMORY_DELETE_STORE_KEY: CapabilityActionKey = CapabilityActionKey(10);
 
 const DEFAULT_LIST_INBOX_LIMIT: usize = 50;
 const MAX_LIST_INBOX_LIMIT: usize = 200;
@@ -48,8 +50,8 @@ impl CapabilityDomain for MemoryDomain {
         CapabilityDomainSpec {
             id: MEMORY_CAPABILITY_DOMAIN_ID,
             name: "Memory",
-            description: "Structured long-term memory stores: append raw inbox items, list/curate bounded entries, archive processed items into FTS5, and search archived memory under room privacy rules.",
-            schema_version: 1,
+            description: "Structured long-term memory stores: create/update/delete stores with room visibility scopes, append inbox items, curate bounded entries, and search FTS5 archives.",
+            schema_version: 2,
         }
     }
 
@@ -58,45 +60,51 @@ impl CapabilityDomain for MemoryDomain {
             CapabilityActionDefinition {
                 key: MEMORY_CREATE_STORE_KEY,
                 action_name: "create_store",
-                description: "Create a new structured memory store with reader permissions, room visibility rule, and curated size budgets.",
+                description: "Create a new structured memory store with reader permissions, room visibility rule (`always`, `when_participant_present`, `only_when_sole_external_actor`, or `only_in_rooms`), and curated size budgets.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "id": { "type": "string" },
                         "name": { "type": "string" },
                         "purpose": { "type": "string" },
-                        "readers": {
-                            "type": "object",
-                            "properties": {
-                                "kind": { "type": "string", "enum": ["all_managed_agents", "actors"] },
-                                "actors": {
-                                    "type": "array",
-                                    "items": { "type": "string" }
-                                }
-                            },
-                            "required": ["kind"]
-                        },
-                        "room_condition": {
-                            "type": "object",
-                            "properties": {
-                                "kind": {
-                                    "type": "string",
-                                    "enum": [
-                                        "always",
-                                        "when_participant_present",
-                                        "only_when_sole_external_actor",
-                                        "only_in_room"
-                                    ]
-                                },
-                                "actor_id": { "type": "string" },
-                                "room_id": { "type": "string" }
-                            },
-                            "required": ["kind"]
-                        },
+                        "readers": readers_schema(),
+                        "room_condition": room_condition_schema(),
                         "max_entries": { "type": "integer", "minimum": 1 },
                         "max_bytes": { "type": "integer", "minimum": 1 }
                     },
                     "required": ["id", "name", "purpose", "readers", "room_condition", "max_entries", "max_bytes"],
+                    "additionalProperties": false
+                }),
+            },
+            CapabilityActionDefinition {
+                key: MEMORY_UPDATE_STORE_KEY,
+                action_name: "update_store",
+                description: "Update an existing memory store's name, purpose, readers, room_condition (`only_in_rooms` etc.), or budgets.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "memory_id": { "type": "string" },
+                        "name": { "type": "string" },
+                        "purpose": { "type": "string" },
+                        "readers": readers_schema(),
+                        "room_condition": room_condition_schema(),
+                        "max_entries": { "type": "integer", "minimum": 1 },
+                        "max_bytes": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["memory_id"],
+                    "additionalProperties": false
+                }),
+            },
+            CapabilityActionDefinition {
+                key: MEMORY_DELETE_STORE_KEY,
+                action_name: "delete_store",
+                description: "Delete a memory store and all of its inbox, curated, and archived entries (`mem:system:friction` cannot be deleted).",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "memory_id": { "type": "string" }
+                    },
+                    "required": ["memory_id"],
                     "additionalProperties": false
                 }),
             },
@@ -233,6 +241,8 @@ impl CapabilityDomain for MemoryDomain {
 
             let outcome = match action_key {
                 MEMORY_CREATE_STORE_KEY => self.create_store(&actor_id, args),
+                MEMORY_UPDATE_STORE_KEY => self.update_store(&actor_id, args),
+                MEMORY_DELETE_STORE_KEY => self.delete_store(&actor_id, args),
                 MEMORY_LIST_STORES_KEY => self.list_stores(&room_id, &actor_id, args),
                 MEMORY_APPEND_INBOX_KEY => self.append_inbox(&room_id, &actor_id, args),
                 MEMORY_LIST_INBOX_KEY => self.list_inbox(&room_id, &actor_id, args),
@@ -275,6 +285,24 @@ struct CreateStoreArgs {
     room_condition: RoomVisibilityRule,
     max_entries: usize,
     max_bytes: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateStoreArgs {
+    memory_id: String,
+    name: Option<String>,
+    purpose: Option<String>,
+    readers: Option<MemoryReaders>,
+    room_condition: Option<RoomVisibilityRule>,
+    max_entries: Option<usize>,
+    max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteStoreArgs {
+    memory_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -387,9 +415,75 @@ impl MemoryDomain {
             .map_err(map_app_error)?;
 
         Ok(format!(
-            "created memory store `{}` | name={:?} | max_entries={} | max_bytes={} | purpose={:?}",
-            store.id, store.name, store.max_entries, store.max_bytes, store.purpose
+            "created memory store `{}` | name={:?} | readers={} | condition={} | max_entries={} | max_bytes={} | purpose={:?}",
+            store.id,
+            store.name,
+            format_readers(&store.readers),
+            format_room_condition(&store.room_condition),
+            store.max_entries,
+            store.max_bytes,
+            store.purpose
         ))
+    }
+
+    fn update_store(
+        &self,
+        caller: &ActorId,
+        args: Value,
+    ) -> Result<String, CapabilityActionResult> {
+        let args: UpdateStoreArgs = parse_args("memory__update_store", args)?;
+        let memory_id = MemoryId::new(parse_non_empty(&args.memory_id, "memory_id")?);
+        if args.name.is_none()
+            && args.purpose.is_none()
+            && args.readers.is_none()
+            && args.room_condition.is_none()
+            && args.max_entries.is_none()
+            && args.max_bytes.is_none()
+        {
+            return Err(invalid_args(
+                "memory__update_store requires at least one field to update",
+            ));
+        }
+
+        let store = self
+            .control
+            .update_memory_store(
+                caller,
+                &memory_id,
+                UpdateMemoryStoreRequest {
+                    name: args.name,
+                    purpose: args.purpose,
+                    readers: args.readers,
+                    room_condition: args.room_condition,
+                    max_entries: args.max_entries,
+                    max_bytes: args.max_bytes,
+                },
+            )
+            .map_err(map_app_error)?;
+
+        Ok(format!(
+            "updated memory store `{}` | name={:?} | readers={} | condition={} | max_entries={} | max_bytes={} | purpose={:?}",
+            store.id,
+            store.name,
+            format_readers(&store.readers),
+            format_room_condition(&store.room_condition),
+            store.max_entries,
+            store.max_bytes,
+            store.purpose
+        ))
+    }
+
+    fn delete_store(
+        &self,
+        caller: &ActorId,
+        args: Value,
+    ) -> Result<String, CapabilityActionResult> {
+        let args: DeleteStoreArgs = parse_args("memory__delete_store", args)?;
+        let memory_id = MemoryId::new(parse_non_empty(&args.memory_id, "memory_id")?);
+        self.control
+            .delete_memory_store(caller, &memory_id)
+            .map_err(map_app_error)?;
+        Ok(format!("deleted memory store `{memory_id}`"))
     }
 
     fn list_stores(
@@ -416,8 +510,14 @@ impl MemoryDomain {
         }
         for store in stores {
             out.push_str(&format!(
-                "\n- {} | name={:?} | max_entries={} | max_bytes={} | purpose={:?}",
-                store.id, store.name, store.max_entries, store.max_bytes, store.purpose
+                "\n- {} | name={:?} | readers={} | condition={} | max_entries={} | max_bytes={} | purpose={:?}",
+                store.id,
+                store.name,
+                format_readers(&store.readers),
+                format_room_condition(&store.room_condition),
+                store.max_entries,
+                store.max_bytes,
+                store.purpose
             ));
         }
         Ok(out)
@@ -725,6 +825,70 @@ impl MemoryDomain {
     }
 }
 
+fn readers_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "kind": { "type": "string", "enum": ["all_managed_agents", "actors"] },
+            "actors": {
+                "type": "array",
+                "items": { "type": "string" }
+            }
+        },
+        "required": ["kind"]
+    })
+}
+
+fn room_condition_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": [
+                    "always",
+                    "when_participant_present",
+                    "only_when_sole_external_actor",
+                    "only_in_rooms"
+                ]
+            },
+            "actor_id": { "type": "string" },
+            "room_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string" }
+            }
+        },
+        "required": ["kind"]
+    })
+}
+
+fn format_readers(readers: &MemoryReaders) -> String {
+    match readers {
+        MemoryReaders::AllManagedAgents => "all_managed_agents".to_string(),
+        MemoryReaders::Actors(actors) => {
+            let ids: Vec<&str> = actors.iter().map(ActorId::as_str).collect();
+            format!("actors:[{}]", ids.join(","))
+        }
+    }
+}
+
+fn format_room_condition(condition: &RoomVisibilityRule) -> String {
+    match condition {
+        RoomVisibilityRule::Always => "always".to_string(),
+        RoomVisibilityRule::WhenParticipantPresent { actor_id } => {
+            format!("when_participant_present:{actor_id}")
+        }
+        RoomVisibilityRule::OnlyWhenSoleExternalActor { actor_id } => {
+            format!("only_when_sole_external_actor:{actor_id}")
+        }
+        RoomVisibilityRule::OnlyInRooms { room_ids } => {
+            let ids: Vec<&str> = room_ids.iter().map(RoomId::as_str).collect();
+            format!("only_in_rooms:[{}]", ids.join(","))
+        }
+    }
+}
+
 fn parse_non_empty(raw: &str, field: &str) -> Result<String, CapabilityActionResult> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -748,8 +912,9 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        MEMORY_DELETE_CURATED_KEY, MEMORY_LIST_CURATED_KEY, MEMORY_LIST_STORES_KEY,
-        MEMORY_SEARCH_ARCHIVE_KEY, MEMORY_UPSERT_CURATED_KEY, MemoryDomain,
+        MEMORY_CREATE_STORE_KEY, MEMORY_DELETE_CURATED_KEY, MEMORY_DELETE_STORE_KEY,
+        MEMORY_LIST_CURATED_KEY, MEMORY_LIST_STORES_KEY, MEMORY_SEARCH_ARCHIVE_KEY,
+        MEMORY_UPDATE_STORE_KEY, MEMORY_UPSERT_CURATED_KEY, MemoryDomain,
     };
     use crate::control::ControlPlane;
 
@@ -1090,5 +1255,231 @@ mod tests {
             .output;
         assert!(hits.contains("RETIRED_GUIDANCE_TOKEN_99"));
         assert!(hits.contains("key=old_rule"));
+    }
+
+    #[tokio::test]
+    async fn only_in_rooms_update_store_and_delete_store_enforce_invariants() {
+        let dir = tempdir().expect("tempdir");
+        let (control, _) =
+            ControlPlane::open(&dir.path().join("fathom.db"), "127.0.0.1:0").expect("open control");
+        let admin = ActorId::new("admin");
+        let arch = ActorId::new("architect");
+
+        let snap = control.snapshot();
+        control
+            .create_actor(
+                &admin,
+                CreateActorRequest {
+                    parent_gen_id: snap.gen_id,
+                    reason: "add architect".to_string(),
+                    id: arch.clone(),
+                    display_name: "Architect".to_string(),
+                    profile: String::new(),
+                    debounce_ms: 0,
+                    disabled: false,
+                    managed_agent: Some(UpsertManagedAgentInput {
+                        soul: "Manage scoped stores.".to_string(),
+                        model_profile_id: None,
+                        capability_domains: BTreeSet::from(["memory".to_string()]),
+                    }),
+                },
+            )
+            .expect("create architect");
+
+        let room_a = control
+            .create_room(
+                &admin,
+                CreateRoomRequest {
+                    id: Some(RoomId::new("room-a")),
+                    title: "Room A".to_string(),
+                },
+            )
+            .expect("room_a");
+        let room_b = control
+            .create_room(
+                &admin,
+                CreateRoomRequest {
+                    id: Some(RoomId::new("room-b")),
+                    title: "Room B".to_string(),
+                },
+            )
+            .expect("room_b");
+        let room_c = control
+            .create_room(
+                &admin,
+                CreateRoomRequest {
+                    id: Some(RoomId::new("room-c")),
+                    title: "Room C".to_string(),
+                },
+            )
+            .expect("room_c");
+
+        let domain = MemoryDomain::new(control.clone());
+        let created = domain
+            .execute(
+                ctx(&room_a.id, &arch),
+                MEMORY_CREATE_STORE_KEY,
+                json!({
+                    "id": "mem:multi:scoped",
+                    "name": "Scoped Multi",
+                    "purpose": "Initial scoped store",
+                    "readers": { "kind": "actors", "actors": ["architect"] },
+                    "room_condition": { "kind": "only_in_rooms", "room_ids": ["room-a", "room-b"] },
+                    "max_entries": 4,
+                    "max_bytes": 512,
+                }),
+            )
+            .await
+            .outcome
+            .expect("create_store");
+        assert!(
+            created
+                .output
+                .contains("condition=only_in_rooms:[room-a,room-b]")
+        );
+
+        domain
+            .execute(
+                ctx(&room_b.id, &arch),
+                MEMORY_UPSERT_CURATED_KEY,
+                json!({
+                    "memory_id": "mem:multi:scoped",
+                    "entry_key": "k1",
+                    "content": "SHARED_MULTI_ROOM_FACT",
+                }),
+            )
+            .await
+            .outcome
+            .expect("upsert from room-b");
+
+        let list_a = domain
+            .execute(ctx(&room_a.id, &arch), MEMORY_LIST_STORES_KEY, json!({}))
+            .await
+            .outcome
+            .expect("list in room-a")
+            .output;
+        assert!(list_a.contains("mem:multi:scoped"));
+        assert!(list_a.contains("readers=actors:[architect]"));
+        assert!(list_a.contains("condition=only_in_rooms:[room-a,room-b]"));
+
+        let read_c = domain
+            .execute(
+                ctx(&room_c.id, &arch),
+                MEMORY_LIST_CURATED_KEY,
+                json!({ "memory_id": "mem:multi:scoped" }),
+            )
+            .await;
+        assert!(matches!(
+            read_c.outcome,
+            Err(ActionError::RuntimeError(err)) if err.code == "forbidden"
+        ));
+
+        // Empty room_ids and shrinking max_bytes below current curated usage are rejected.
+        let empty_rooms = domain
+            .execute(
+                ctx(&room_a.id, &arch),
+                MEMORY_UPDATE_STORE_KEY,
+                json!({
+                    "memory_id": "mem:multi:scoped",
+                    "room_condition": { "kind": "only_in_rooms", "room_ids": [] },
+                }),
+            )
+            .await;
+        assert!(matches!(
+            empty_rooms.outcome,
+            Err(ActionError::InputError(err)) if err.code == "invalid_args"
+        ));
+
+        let shrink_bytes = domain
+            .execute(
+                ctx(&room_a.id, &arch),
+                MEMORY_UPDATE_STORE_KEY,
+                json!({
+                    "memory_id": "mem:multi:scoped",
+                    "max_bytes": 4,
+                }),
+            )
+            .await;
+        assert!(matches!(
+            shrink_bytes.outcome,
+            Err(ActionError::InputError(err)) if err.code == "invalid_args"
+        ));
+
+        // Expanding room_condition to include room-c makes curated entries visible there.
+        let updated = domain
+            .execute(
+                ctx(&room_a.id, &arch),
+                MEMORY_UPDATE_STORE_KEY,
+                json!({
+                    "memory_id": "mem:multi:scoped",
+                    "purpose": "Updated scoped store",
+                    "room_condition": { "kind": "only_in_rooms", "room_ids": ["room-a", "room-c"] },
+                }),
+            )
+            .await
+            .outcome
+            .expect("update_store expands to room-c");
+        assert!(updated.output.contains("only_in_rooms:[room-a,room-c]"));
+
+        let read_c_after = domain
+            .execute(
+                ctx(&room_c.id, &arch),
+                MEMORY_LIST_CURATED_KEY,
+                json!({ "memory_id": "mem:multi:scoped" }),
+            )
+            .await
+            .outcome
+            .expect("read from room-c after update")
+            .output;
+        assert!(read_c_after.contains("SHARED_MULTI_ROOM_FACT"));
+
+        // Deleting mem:system:friction is always rejected.
+        let del_friction = domain
+            .execute(
+                ctx(&room_a.id, &arch),
+                MEMORY_DELETE_STORE_KEY,
+                json!({ "memory_id": fathom_protocol::SYSTEM_FRICTION_MEMORY_ID }),
+            )
+            .await;
+        assert!(matches!(
+            del_friction.outcome,
+            Err(ActionError::InputError(err)) if err.code == "invalid_args"
+        ));
+
+        // Deleting a normal store removes the store, curated entries, and its FTS5 archive.
+        domain
+            .execute(
+                ctx(&room_a.id, &arch),
+                MEMORY_DELETE_CURATED_KEY,
+                json!({ "memory_id": "mem:multi:scoped", "entry_key": "k1" }),
+            )
+            .await
+            .outcome
+            .expect("archive k1 before store delete");
+        domain
+            .execute(
+                ctx(&room_a.id, &arch),
+                MEMORY_DELETE_STORE_KEY,
+                json!({ "memory_id": "mem:multi:scoped" }),
+            )
+            .await
+            .outcome
+            .expect("delete_store succeeds");
+
+        let stores_after = control.list_memory_stores(&admin).expect("list stores");
+        assert!(
+            !stores_after
+                .iter()
+                .any(|s| s.id.as_str() == "mem:multi:scoped")
+        );
+        let hits = control
+            .search_memory_archive(
+                &admin,
+                "SHARED_MULTI_ROOM_FACT",
+                Some(&MemoryId::new("mem:multi:scoped")),
+                10,
+            )
+            .expect("search deleted store archive");
+        assert!(hits.is_empty());
     }
 }

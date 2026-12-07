@@ -705,26 +705,76 @@ impl ManagedAgentRunner {
                 }
             }
 
-            // Publish any `room__post_message` calls.
+            // Publish any `room__post_message` calls (current room and verified cross-room targets).
+            let mut cross_room_notes: Vec<String> = Vec::new();
             if !post_requests.is_empty() {
-                let valid_events: Vec<RoomEventKind> = post_requests
-                    .into_iter()
-                    .map(|req| RoomEventKind::MessagePosted {
+                let mut current_room_events: Vec<RoomEventKind> = Vec::new();
+                let mut cross_room_posts: Vec<(RoomId, RoomEventKind)> = Vec::new();
+                for req in post_requests {
+                    let event = RoomEventKind::MessagePosted {
                         message_id: MessageId::new(new_id("msg")),
                         content: req.content,
                         in_reply_to: req.in_reply_to,
-                    })
-                    .collect();
-                if !valid_events.is_empty() {
-                    let count = valid_events.len();
-                    if self
+                    };
+                    match req.room_id {
+                        Some(target_room_id) if target_room_id != self.room_id => {
+                            cross_room_posts.push((target_room_id, event));
+                        }
+                        _ => current_room_events.push(event),
+                    }
+                }
+
+                if !current_room_events.is_empty() {
+                    let count = current_room_events.len();
+                    match self
                         .control
-                        .append_room_events(&self.actor_id, &self.room_id, valid_events)
+                        .append_room_events(&self.actor_id, &self.room_id, current_room_events)
                         .await
-                        .is_ok()
                     {
-                        posted_message = true;
-                        summary.posted_messages += count;
+                        Ok(_) => {
+                            posted_message = true;
+                            summary.posted_messages += count;
+                        }
+                        Err(err) => {
+                            validation_errors
+                                .push(format!("cannot post to room `{}`: {err}", self.room_id));
+                        }
+                    }
+                }
+
+                for (target_room_id, event) in cross_room_posts {
+                    let target_room = match self.control.get_room_internal(&target_room_id) {
+                        Ok(room) => room,
+                        Err(err) => {
+                            validation_errors
+                                .push(format!("cannot post to room `{target_room_id}`: {err}"));
+                            continue;
+                        }
+                    };
+                    if !target_room.participants.contains(&self.actor_id) {
+                        validation_errors.push(format!(
+                            "cannot post to room `{target_room_id}`: actor `{}` is not a participant of that room",
+                            self.actor_id
+                        ));
+                        continue;
+                    }
+                    match self
+                        .control
+                        .append_room_events(&self.actor_id, &target_room_id, vec![event])
+                        .await
+                    {
+                        Ok(committed) => {
+                            posted_message = true;
+                            summary.posted_messages += committed.len();
+                            let seq = committed.last().map_or(0, |e| e.seq);
+                            cross_room_notes.push(format!(
+                                "Posted message to room `{target_room_id}` (seq={seq})."
+                            ));
+                        }
+                        Err(err) => {
+                            validation_errors
+                                .push(format!("cannot post to room `{target_room_id}`: {err}"));
+                        }
                     }
                 }
             }
@@ -733,6 +783,8 @@ impl ManagedAgentRunner {
                 if semantic_retries < MAX_SEMANTIC_RETRIES_PER_TURN {
                     semantic_retries += 1;
                     transient_notes.extend(validation_errors);
+                    transient_notes.extend(std::mem::take(&mut cross_room_notes));
+                    let _ = self.sync_epoch();
                     continue;
                 }
                 let detail = validation_errors.join("; ");
@@ -769,6 +821,7 @@ impl ManagedAgentRunner {
                 || (started_background && !posted_message && !called_pass)
                 || (self_compacted && !posted_message && !called_pass);
             if needs_next_step {
+                transient_notes.extend(std::mem::take(&mut cross_room_notes));
                 let _ = self.sync_epoch();
                 continue;
             }
@@ -1033,13 +1086,22 @@ struct PostMessageArgs {
     content: String,
     #[serde(default)]
     in_reply_to: Option<MessageId>,
+    #[serde(default)]
+    room_id: Option<RoomId>,
 }
 
 fn parse_post_message_args(args_json: &str) -> Result<PostMessageArgs, String> {
-    let parsed: PostMessageArgs = serde_json::from_str(args_json)
+    let mut parsed: PostMessageArgs = serde_json::from_str(args_json)
         .map_err(|err| format!("invalid arguments for `room__post_message`: {err}"))?;
     if parsed.content.trim().is_empty() {
         return Err("`room__post_message.content` must not be empty".to_string());
+    }
+    if let Some(room_id) = parsed.room_id.take() {
+        let trimmed = room_id.as_str().trim();
+        if trimmed.is_empty() {
+            return Err("`room__post_message.room_id` must not be empty".to_string());
+        }
+        parsed.room_id = Some(RoomId::new(trimmed));
     }
     Ok(parsed)
 }

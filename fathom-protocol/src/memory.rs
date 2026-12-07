@@ -17,7 +17,7 @@ pub enum RoomVisibilityRule {
     Always,
     WhenParticipantPresent { actor_id: ActorId },
     OnlyWhenSoleExternalActor { actor_id: ActorId },
-    OnlyInRoom { room_id: RoomId },
+    OnlyInRooms { room_ids: BTreeSet<RoomId> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +71,22 @@ pub struct CreateMemoryStoreRequest {
     pub room_condition: RoomVisibilityRule,
     pub max_entries: usize,
     pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UpdateMemoryStoreRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    pub readers: Option<MemoryReaders>,
+    #[serde(default)]
+    pub room_condition: Option<RoomVisibilityRule>,
+    #[serde(default)]
+    pub max_entries: Option<usize>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

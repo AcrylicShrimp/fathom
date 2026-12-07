@@ -181,7 +181,7 @@ fn builtin_room_tools() -> Vec<Value> {
         json!({
             "type": "function",
             "name": ROOM_POST_MESSAGE_TOOL_NAME,
-            "description": "Post a message to the room group chat. Mention specific peers naturally with `@actor_id` in `content` when addressing or handing off to them.",
+            "description": "Post a message to the current room or another room you participate in (optional `room_id`). Mention specific peers naturally with `@actor_id` in `content` when addressing or handing off to them.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -192,6 +192,10 @@ fn builtin_room_tools() -> Vec<Value> {
                     "in_reply_to": {
                         "type": "string",
                         "description": "Optional message_id this message replies to."
+                    },
+                    "room_id": {
+                        "type": "string",
+                        "description": "Optional target room_id. Omit to post to the current room; when targeting another room, you must be a participant of that room."
                     }
                 },
                 "required": ["content"],
@@ -265,6 +269,8 @@ mod tests {
         assert!(names.contains(&"history__get_execution"));
         assert!(names.contains(&"history__read_execution"));
         assert!(names.contains(&"memory__list_stores"));
+        assert!(names.contains(&"memory__update_store"));
+        assert!(names.contains(&"memory__delete_store"));
         assert!(names.contains(&"memory__list_inbox"));
         assert!(names.contains(&"memory__upsert_curated"));
         assert!(names.contains(&"memory__delete_curated"));

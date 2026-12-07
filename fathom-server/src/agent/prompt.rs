@@ -145,6 +145,8 @@ pub struct PromptEpoch {
     injected_memory_ids: BTreeSet<MemoryId>,
     last_seen_workspaces: BTreeMap<String, WorkspaceId>,
     last_seen_participants: BTreeSet<ActorId>,
+    last_seen_membership_rev: u64,
+    last_seen_other_rooms: BTreeMap<RoomId, String>,
     known_executions: BTreeMap<ExecutionId, ActorId>,
     started_own_executions: BTreeMap<ExecutionId, (String, String)>,
     paired_own_executions: BTreeSet<ExecutionId>,
@@ -164,6 +166,8 @@ impl PromptEpoch {
         let workspace_roots = control.list_room_workspace_roots(room_id)?;
         let schedules = control.list_schedules_internal(room_id)?;
         let eligible_memories = control.list_eligible_memory_curated(&room, actor_id, &snapshot)?;
+        let initial_membership_rev = control.room_membership_rev();
+        let other_joined_rooms = control.list_other_joined_rooms(actor_id, room_id)?;
 
         let stable_prefix = build_stable_prefix(
             &snapshot,
@@ -171,6 +175,7 @@ impl PromptEpoch {
             &room,
             actor_id,
             &participants_with_seq,
+            &other_joined_rooms,
             &workspace_roots,
             &schedules,
             &eligible_memories,
@@ -220,6 +225,8 @@ impl PromptEpoch {
             injected_memory_ids,
             last_seen_workspaces,
             last_seen_participants,
+            last_seen_membership_rev: initial_membership_rev,
+            last_seen_other_rooms: other_joined_rooms,
             known_executions: BTreeMap::new(),
             started_own_executions: BTreeMap::new(),
             paired_own_executions: BTreeSet::new(),
@@ -266,12 +273,16 @@ impl PromptEpoch {
             if revoked {
                 let participants_with_seq =
                     control.list_room_participants_with_seq(&self.room_id)?;
+                let cur_membership_rev = control.room_membership_rev();
+                let other_joined_rooms =
+                    control.list_other_joined_rooms(&self.actor_id, &self.room_id)?;
                 self.stable_prefix = build_stable_prefix(
                     &snapshot,
                     registry,
                     &room,
                     &self.actor_id,
                     &participants_with_seq,
+                    &other_joined_rooms,
                     &workspace_roots,
                     &schedules,
                     &eligible_now,
@@ -280,6 +291,8 @@ impl PromptEpoch {
                     .retain(|entry| entry.kind != TimelineEntryKind::MemoryDelta);
                 self.injected_memory_ids = eligible_now.keys().cloned().collect();
                 self.last_seen_snapshot_memory_revs = snapshot.memory_revs.clone();
+                self.last_seen_other_rooms = other_joined_rooms;
+                self.last_seen_membership_rev = cur_membership_rev;
                 self.last_measured_input_tokens = None;
                 self.last_measured_bytes = 0;
                 outcome.rebuilt_epoch = true;
@@ -305,6 +318,21 @@ impl PromptEpoch {
                 }
                 self.last_seen_snapshot_memory_revs = snapshot.memory_revs.clone();
             }
+        }
+
+        let cur_membership_rev = control.room_membership_rev();
+        if cur_membership_rev != self.last_seen_membership_rev {
+            let other_rooms = control.list_other_joined_rooms(&self.actor_id, &self.room_id)?;
+            if other_rooms != self.last_seen_other_rooms {
+                self.timeline.push(TimelineEntry {
+                    seq: self.last_seen_seq,
+                    kind: TimelineEntryKind::StructuralDelta,
+                    execution_id: None,
+                    payload: TimelinePayload::UserLine(render_joined_rooms_delta(&other_rooms)),
+                });
+                self.last_seen_other_rooms = other_rooms;
+            }
+            self.last_seen_membership_rev = cur_membership_rev;
         }
 
         Ok(outcome)
@@ -1133,6 +1161,8 @@ impl PromptEpoch {
         let workspace_roots = control.list_room_workspace_roots(&self.room_id)?;
         let schedules = control.list_schedules_internal(&self.room_id)?;
         let eligible = control.list_eligible_memory_curated(&room, &self.actor_id, &snapshot)?;
+        let cur_membership_rev = control.room_membership_rev();
+        let other_joined_rooms = control.list_other_joined_rooms(&self.actor_id, &self.room_id)?;
 
         self.stable_prefix = build_stable_prefix(
             &snapshot,
@@ -1140,6 +1170,7 @@ impl PromptEpoch {
             &room,
             &self.actor_id,
             &participants_with_seq,
+            &other_joined_rooms,
             &workspace_roots,
             &schedules,
             &eligible,
@@ -1161,6 +1192,8 @@ impl PromptEpoch {
             .unwrap_or(1);
         self.last_seen_snapshot_memory_revs = snapshot.memory_revs.clone();
         self.injected_memory_ids = eligible.keys().cloned().collect();
+        self.last_seen_other_rooms = other_joined_rooms;
+        self.last_seen_membership_rev = cur_membership_rev;
         self.last_seen_workspaces = workspace_roots
             .iter()
             .map(|(alias, (ws_id, _))| (alias.clone(), ws_id.clone()))
@@ -1251,6 +1284,7 @@ fn build_stable_prefix(
     room: &Room,
     actor_id: &ActorId,
     participants_with_seq: &[(ActorId, u64)],
+    other_joined_rooms: &BTreeMap<RoomId, String>,
     workspace_roots: &BTreeMap<String, (WorkspaceId, PathBuf)>,
     schedules: &[Schedule],
     eligible_memories: &BTreeMap<MemoryId, (MemoryStore, Vec<MemoryCuratedEntry>)>,
@@ -1300,6 +1334,8 @@ fn build_stable_prefix(
             })
         })
         .collect();
+
+    let other_rooms_section = format_other_rooms(other_joined_rooms);
 
     let mut workspaces_section = String::new();
     for (alias, (workspace_id, root_path)) in workspace_roots {
@@ -1355,7 +1391,9 @@ fn build_stable_prefix(
         "## Fathom v2 Harness Contract\n\
          You operate inside a deterministic multi-actor room runtime.\n\
          - Strict Tool-Only Turn Contract: Every turn MUST invoke one or more API tools (`room__post_message`, `room__pass`, `room__compact`, or domain actions). Plain-text output without a tool call is invalid and rejected.\n\
-         - To speak in the room, call `room__post_message` (`content`, optional `in_reply_to: message_id`). Address or hand off to peers naturally with `@actor_id` inside `content`.\n\
+         - To speak in the current room—or post directly to another room you participate in (listed under `Other Joined Rooms`)—call `room__post_message` (`content`, optional `room_id`, optional `in_reply_to`). Address or hand off to peers with `@actor_id`; when handing off across rooms, include self-contained context since peers only see messages in rooms they share.\n\
+         - Room Isolation & Cross-Room State: Each room maintains an isolated message timeline and `history__*` scope—messages in one room are never visible in other rooms. Keep static identity and directives in `soul`, and persist mutable cross-room or per-run state in scoped `MemoryStore`s (`only_in_rooms`, key-based `memory__upsert_curated` overwrite, `memory__delete_curated` archive, `memory__update_store` / `memory__delete_store`).\n\
+         - Coordinating Multi-Room Workflows (`harness`): Before creating actors or rooms for a workflow, design its room topology, static vs mutable state boundaries (assign scoped `MemoryStore`s with clear key/reset conventions in `purpose`), and required `capability_domains` (`memory`, `history`, etc.) so participants remain self-sufficient.\n\
          - If no reply or action is warranted (e.g., another peer handles it, nothing new on a scheduled check, or simple acknowledgment with no new action), call `room__pass`.\n\
          - When working history grows long or switching tasks, call `room__compact` (optional `focus`) to summarize older events cleanly.\n\
          - Workspace paths use `workspace://<alias>` or `workspace://<alias>/<subpath>`. Nested subdirectory `AGENTS.md` files inject automatically once when you access paths inside subdirectories.\n\
@@ -1376,6 +1414,8 @@ fn build_stable_prefix(
          {}\n\
          ## Initial Participants (joined_seq order)\n\
          {}\n\n\
+         ## Initial Other Joined Rooms\n\
+         {}\n\n\
          ## Initial Attached Workspaces & Layer 4 Root AGENTS.md\n\
          {}\n\n\
          ## Initial Room Schedules\n\
@@ -1393,6 +1433,7 @@ fn build_stable_prefix(
         snapshot.gen_id,
         domains_section,
         serde_json::to_string_pretty(&participants_json).unwrap_or_else(|_| "[]".to_string()),
+        other_rooms_section,
         workspaces_section.trim_end(),
         serde_json::to_string_pretty(&schedules_json).unwrap_or_else(|_| "[]".to_string()),
         memory_section.trim_end(),
@@ -1403,6 +1444,25 @@ fn build_stable_prefix(
         label: "system_prefix".to_string(),
         content,
     })
+}
+
+fn format_other_rooms(other_rooms: &BTreeMap<RoomId, String>) -> String {
+    let mut text = String::new();
+    for (room_id, title) in other_rooms {
+        text.push_str(&format!("- room_id=`{room_id}` title={title:?}\n"));
+    }
+    if text.is_empty() {
+        "(none)".to_string()
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
+fn render_joined_rooms_delta(other_rooms: &BTreeMap<RoomId, String>) -> String {
+    format!(
+        "[contract_delta: joined_rooms_updated] other_joined_rooms:\n{}",
+        format_other_rooms(other_rooms)
+    )
 }
 
 fn render_memory_store_delta(
@@ -1891,6 +1951,181 @@ mod tests {
         assert!(items3.iter().any(|item| matches!(
             item,
             PromptItem::Message { content, .. } if content.contains("AUTH SUBDIR RULES")
+        )));
+    }
+
+    #[tokio::test]
+    async fn prompt_epoch_tracks_other_joined_rooms_without_breaking_prefix_and_rebuilds_on_store_delete()
+     {
+        let dir = tempdir().expect("tempdir");
+        let (control, _) =
+            ControlPlane::open(&dir.path().join("fathom.db"), "127.0.0.1:0").expect("open control");
+        let registry = CapabilityDomainRegistry::build_default_registry(control.clone());
+        let admin = ActorId::new("admin");
+        let arch = ActorId::new("architect");
+        control
+            .create_actor(
+                &admin,
+                CreateActorRequest {
+                    parent_gen_id: 1,
+                    reason: "add architect".to_string(),
+                    id: arch.clone(),
+                    display_name: "Architect".to_string(),
+                    profile: "Systems".to_string(),
+                    debounce_ms: 0,
+                    disabled: false,
+                    managed_agent: Some(UpsertManagedAgentInput {
+                        soul: "Coordinate cleanly.".to_string(),
+                        model_profile_id: None,
+                        capability_domains: BTreeSet::from(["memory".to_string()]),
+                    }),
+                },
+            )
+            .expect("architect");
+
+        let room_a = control
+            .create_room(
+                &admin,
+                CreateRoomRequest {
+                    id: Some(RoomId::new("room-a")),
+                    title: "Room A".to_string(),
+                },
+            )
+            .expect("room_a");
+        let room_b = control
+            .create_room(
+                &admin,
+                CreateRoomRequest {
+                    id: Some(RoomId::new("room-b")),
+                    title: "Room B".to_string(),
+                },
+            )
+            .expect("room_b");
+        let room_c = control
+            .create_room(
+                &admin,
+                CreateRoomRequest {
+                    id: Some(RoomId::new("room-c")),
+                    title: "Room C".to_string(),
+                },
+            )
+            .expect("room_c");
+
+        for room_id in [&room_a.id, &room_b.id] {
+            control
+                .append_room_events(
+                    &admin,
+                    room_id,
+                    vec![RoomEventKind::ParticipantAdded {
+                        target_actor_id: arch.clone(),
+                    }],
+                )
+                .await
+                .expect("join initial rooms");
+        }
+
+        let store_id = MemoryId::new("mem:team:multi");
+        control
+            .create_memory_store(
+                &admin,
+                CreateMemoryStoreRequest {
+                    id: store_id.clone(),
+                    name: "Team Multi".to_string(),
+                    purpose: "Shared state across room-a and room-b".to_string(),
+                    readers: MemoryReaders::AllManagedAgents,
+                    room_condition: RoomVisibilityRule::OnlyInRooms {
+                        room_ids: BTreeSet::from([room_a.id.clone(), room_b.id.clone()]),
+                    },
+                    max_entries: 4,
+                    max_bytes: 1024,
+                },
+            )
+            .expect("create multi-room store");
+        control
+            .upsert_memory_curated(
+                &admin,
+                UpsertMemoryCuratedRequest {
+                    memory_id: store_id.clone(),
+                    entry_key: "shared_key".to_string(),
+                    content: "MULTI_ROOM_STATE_1".to_string(),
+                },
+            )
+            .expect("upsert shared state");
+
+        let mut epoch =
+            PromptEpoch::initialize(&control, &registry, &room_a.id, &arch).expect("init");
+        let turn1 = epoch.render_items(None, &[]);
+        let PromptItem::Message { content: sys1, .. } = &turn1[0] else {
+            panic!("expected system message");
+        };
+        assert!(sys1.contains("## Initial Other Joined Rooms"));
+        assert!(sys1.contains("room_id=`room-b` title=\"Room B\""));
+        assert!(!sys1.contains("room_id=`room-a`"));
+        assert!(!sys1.contains("room_id=`room-c`"));
+        assert!(sys1.contains("MULTI_ROOM_STATE_1"));
+        assert!(sys1.contains("Room Isolation & Cross-Room State"));
+
+        // Joining room-c appends a ContractDelta while keeping stable_prefix byte-identical.
+        control
+            .append_room_events(
+                &admin,
+                &room_c.id,
+                vec![RoomEventKind::ParticipantAdded {
+                    target_actor_id: arch.clone(),
+                }],
+            )
+            .await
+            .expect("join room-c");
+        let sync2 = epoch.sync_epoch(&control, &registry).expect("sync2");
+        assert!(!sync2.rebuilt_epoch);
+        let turn2 = epoch.render_items(None, &[]);
+        assert_eq!(turn2[0], turn1[0]);
+        assert!(turn2.iter().skip(1).any(|item| matches!(
+            item,
+            PromptItem::Message { content, .. }
+                if content.contains("[contract_delta: joined_rooms_updated]")
+                    && content.contains("room_id=`room-b`")
+                    && content.contains("room_id=`room-c`")
+        )));
+
+        // Leaving room-b appends an updated delta still preserving stable_prefix.
+        control
+            .append_room_events(
+                &admin,
+                &room_b.id,
+                vec![RoomEventKind::ParticipantRemoved {
+                    target_actor_id: arch.clone(),
+                }],
+            )
+            .await
+            .expect("leave room-b");
+        let sync3 = epoch.sync_epoch(&control, &registry).expect("sync3");
+        assert!(!sync3.rebuilt_epoch);
+        let turn3 = epoch.render_items(None, &[]);
+        assert_eq!(turn3[0], turn1[0]);
+        let latest_delta = turn3
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                PromptItem::Message { content, .. } => content
+                    .rsplit_once("[contract_delta: joined_rooms_updated]")
+                    .map(|(_, tail)| tail),
+                _ => None,
+            })
+            .expect("latest joined_rooms_updated delta");
+        assert!(latest_delta.contains("room_id=`room-c`"));
+        assert!(!latest_delta.contains("room_id=`room-b`"));
+
+        // Deleting the eligible memory store triggers epoch rebuild and purges its content.
+        control
+            .delete_memory_store(&admin, &store_id)
+            .expect("delete memory store");
+        let sync4 = epoch.sync_epoch(&control, &registry).expect("sync4");
+        assert!(sync4.rebuilt_epoch);
+        let turn4 = epoch.render_items(None, &[]);
+        assert!(!turn4.iter().any(|item| matches!(
+            item,
+            PromptItem::Message { content, .. } if content.contains("MULTI_ROOM_STATE_1")
         )));
     }
 }

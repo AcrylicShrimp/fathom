@@ -13,7 +13,7 @@ use fathom_protocol::{
     CreateWorkspaceRequest, ExecutionStatus, MemoryId, MemoryReaders, ModelProfile, PolicyEffect,
     PolicyRule, RoomEvent, RoomEventKind, RoomId, RoomVisibilityRule, SYSTEM_FRICTION_MEMORY_ID,
     SYSTEM_ROOM_ID, ScheduleId, ScheduleRun, ScheduleRunOutcome, ScheduleSpecKind,
-    UpsertManagedAgentInput, UpsertMemoryCuratedRequest,
+    UpdateMemoryStoreRequest, UpsertManagedAgentInput, UpsertMemoryCuratedRequest,
 };
 use fathom_server::{ControlPlane, ServerOptions, start_server};
 use serde_json::{Value, json};
@@ -1294,6 +1294,48 @@ async fn memory_domain_curated_delete_archives_to_fts5_and_enforces_budgets_poli
         .expect("search archived k2");
     assert_eq!(hits_k2.len(), 1);
     assert_eq!(hits_k2[0].entry_key, "k2");
+
+    // HTTP PATCH /v1/memory/stores/{id} updates purpose/budgets; DELETE removes store cleanly.
+    let patch_resp = client
+        .patch(format!("{base_url}/v1/memory/stores/mem:budget:test"))
+        .bearer_auth(&admin_token)
+        .json(&UpdateMemoryStoreRequest {
+            purpose: Some("Updated via HTTP".to_string()),
+            max_entries: Some(8),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .expect("http patch store");
+    assert_eq!(patch_resp.status(), reqwest::StatusCode::OK);
+    let patched_store: fathom_protocol::MemoryStore =
+        patch_resp.json().await.expect("patched store json");
+    assert_eq!(patched_store.purpose, "Updated via HTTP");
+    assert_eq!(patched_store.max_entries, 8);
+
+    let del_friction = client
+        .delete(format!(
+            "{base_url}/v1/memory/stores/{SYSTEM_FRICTION_MEMORY_ID}"
+        ))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("http delete friction");
+    assert_eq!(del_friction.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let del_store = client
+        .delete(format!("{base_url}/v1/memory/stores/mem:budget:test"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("http delete store");
+    assert_eq!(del_store.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(
+        control
+            .search_memory_archive(&admin, "SECOND_RULE_ACTIVE", Some(&store_id), 10)
+            .expect("search deleted store archive")
+            .is_empty()
+    );
 
     server_task.abort();
 }
