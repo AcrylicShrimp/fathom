@@ -38,7 +38,8 @@ pub enum WizardOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardScreen {
     ChooseMode,
-    LocalForm,
+    LocalServerForm,
+    LocalModelForm,
     RemoteForm,
 }
 
@@ -94,7 +95,8 @@ pub struct WizardState {
     pub screen: WizardScreen,
     pub mode_idx: usize,
     pub preset: ModelPreset,
-    pub local_focus: usize,
+    pub local_server_focus: usize,
+    pub local_model_focus: usize,
     pub local_id: TextEditor,
     pub local_addr: TextEditor,
     pub base_url: TextEditor,
@@ -129,7 +131,8 @@ impl WizardState {
             screen: WizardScreen::ChooseMode,
             mode_idx: 0,
             preset,
-            local_focus: 2,
+            local_server_focus: 0,
+            local_model_focus: 0,
             local_id: TextEditor::with_text(default_id),
             local_addr: TextEditor::with_text(default_addr),
             base_url: TextEditor::with_text(base_url),
@@ -156,23 +159,29 @@ impl WizardState {
         self.error_msg = None;
     }
 
-    fn active_local_editor_mut(&mut self) -> Option<(&mut TextEditor, bool)> {
-        match self.local_focus {
-            1 => Some((&mut self.local_id, false)),
-            2 => Some((&mut self.local_addr, false)),
-            3 => Some((&mut self.base_url, false)),
-            4 => Some((&mut self.model, false)),
-            5 => Some((&mut self.api_key_env, false)),
-            6 => Some((&mut self.api_key_val, !self.reveal_secrets)),
+    fn active_local_server_editor_mut(&mut self) -> Option<&mut TextEditor> {
+        match self.local_server_focus {
+            0 => Some(&mut self.local_id),
+            1 => Some(&mut self.local_addr),
             _ => None,
         }
     }
 
-    fn active_remote_editor_mut(&mut self) -> Option<(&mut TextEditor, bool)> {
+    fn active_local_model_editor_mut(&mut self) -> Option<&mut TextEditor> {
+        match self.local_model_focus {
+            1 => Some(&mut self.base_url),
+            2 => Some(&mut self.model),
+            3 => Some(&mut self.api_key_env),
+            4 => Some(&mut self.api_key_val),
+            _ => None,
+        }
+    }
+
+    fn active_remote_editor_mut(&mut self) -> Option<&mut TextEditor> {
         match self.remote_focus {
-            0 => Some((&mut self.remote_url, false)),
-            1 => Some((&mut self.remote_token, !self.reveal_secrets)),
-            2 => Some((&mut self.remote_id, false)),
+            0 => Some(&mut self.remote_url),
+            1 => Some(&mut self.remote_token),
+            2 => Some(&mut self.remote_id),
             _ => None,
         }
     }
@@ -205,7 +214,7 @@ pub fn handle_wizard_key(state: &mut WizardState, key: KeyEvent) -> WizardComman
             }
             KeyCode::Enter => {
                 state.screen = if state.mode_idx == 0 {
-                    WizardScreen::LocalForm
+                    WizardScreen::LocalServerForm
                 } else {
                     WizardScreen::RemoteForm
                 };
@@ -213,7 +222,33 @@ pub fn handle_wizard_key(state: &mut WizardState, key: KeyEvent) -> WizardComman
             KeyCode::Esc if state.allow_cancel => return WizardCommand::Cancel,
             _ => {}
         },
-        WizardScreen::LocalForm => {
+        WizardScreen::LocalServerForm => match key.code {
+            KeyCode::Esc => {
+                state.screen = WizardScreen::ChooseMode;
+                state.status_msg = None;
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                state.local_server_focus = (state.local_server_focus + 1) % 2;
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                state.local_server_focus = (state.local_server_focus + 1) % 2;
+            }
+            KeyCode::Enter => match validate_local_server_fields(state) {
+                Ok(_) => {
+                    state.screen = WizardScreen::LocalModelForm;
+                    state.status_msg = None;
+                }
+                Err(err) => {
+                    state.error_msg = Some(err.to_string());
+                }
+            },
+            _ => {
+                if let Some(editor) = state.active_local_server_editor_mut() {
+                    apply_editor_key(editor, key);
+                }
+            }
+        },
+        WizardScreen::LocalModelForm => {
             if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
                 state.reveal_secrets = !state.reveal_secrets;
                 return WizardCommand::Continue;
@@ -225,28 +260,28 @@ pub fn handle_wizard_key(state: &mut WizardState, key: KeyEvent) -> WizardComman
             }
             match key.code {
                 KeyCode::Esc => {
-                    state.screen = WizardScreen::ChooseMode;
+                    state.screen = WizardScreen::LocalServerForm;
                     state.status_msg = None;
                 }
                 KeyCode::Tab | KeyCode::Down => {
-                    state.local_focus = (state.local_focus + 1) % 7;
+                    state.local_model_focus = (state.local_model_focus + 1) % 5;
                 }
                 KeyCode::BackTab | KeyCode::Up => {
-                    state.local_focus = (state.local_focus + 6) % 7;
+                    state.local_model_focus = (state.local_model_focus + 4) % 5;
                 }
                 KeyCode::Enter => {
                     return WizardCommand::SubmitLocal { verify_model: true };
                 }
-                KeyCode::Left if state.local_focus == 0 => {
+                KeyCode::Left if state.local_model_focus == 0 => {
                     let prev = state.preset.prev();
                     state.apply_preset(prev);
                 }
-                KeyCode::Right if state.local_focus == 0 => {
+                KeyCode::Right if state.local_model_focus == 0 => {
                     let next = state.preset.next();
                     state.apply_preset(next);
                 }
                 _ => {
-                    if let Some((editor, _)) = state.active_local_editor_mut() {
+                    if let Some(editor) = state.active_local_model_editor_mut() {
                         apply_editor_key(editor, key);
                     }
                 }
@@ -270,7 +305,7 @@ pub fn handle_wizard_key(state: &mut WizardState, key: KeyEvent) -> WizardComman
                 }
                 KeyCode::Enter => return WizardCommand::SubmitRemote,
                 _ => {
-                    if let Some((editor, _)) = state.active_remote_editor_mut() {
+                    if let Some(editor) = state.active_remote_editor_mut() {
                         apply_editor_key(editor, key);
                     }
                 }
@@ -279,6 +314,19 @@ pub fn handle_wizard_key(state: &mut WizardState, key: KeyEvent) -> WizardComman
     }
 
     WizardCommand::Continue
+}
+
+fn validate_local_server_fields(state: &WizardState) -> Result<(String, SocketAddr)> {
+    let id = state.local_id.as_str().trim().to_string();
+    validate_server_id(&id)?;
+
+    let addr: SocketAddr = state
+        .local_addr
+        .as_str()
+        .trim()
+        .parse()
+        .map_err(|_| anyhow!("listen address must be host:port (e.g. 127.0.0.1:7700)"))?;
+    Ok((id, addr))
 }
 
 fn apply_editor_key(editor: &mut TextEditor, key: KeyEvent) {
@@ -308,15 +356,7 @@ pub async fn execute_local_wizard_submit(
     state: &WizardState,
     verify_model: bool,
 ) -> Result<ServerTarget> {
-    let id = state.local_id.as_str().trim().to_string();
-    validate_server_id(&id)?;
-
-    let addr: SocketAddr = state
-        .local_addr
-        .as_str()
-        .trim()
-        .parse()
-        .map_err(|_| anyhow!("listen address must be host:port (e.g. 127.0.0.1:7700)"))?;
+    let (id, addr) = validate_local_server_fields(state)?;
 
     let base_url = state.base_url.as_str().trim().to_string();
     if base_url.is_empty() {
@@ -461,7 +501,8 @@ pub fn draw_wizard(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
     let box_width = area.width.min(82);
     let box_height = match state.screen {
         WizardScreen::ChooseMode => area.height.min(18),
-        WizardScreen::LocalForm => area.height.min(27),
+        WizardScreen::LocalServerForm => area.height.min(16),
+        WizardScreen::LocalModelForm => area.height.min(23),
         WizardScreen::RemoteForm => area.height.min(19),
     };
     let popup = centered_rect(area, box_width, box_height);
@@ -476,7 +517,8 @@ pub fn draw_wizard(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
 
     match state.screen {
         WizardScreen::ChooseMode => draw_choose_mode(frame, inner, state),
-        WizardScreen::LocalForm => draw_local_form(frame, inner, state),
+        WizardScreen::LocalServerForm => draw_local_server_form(frame, inner, state),
+        WizardScreen::LocalModelForm => draw_local_model_form(frame, inner, state),
         WizardScreen::RemoteForm => draw_remote_form(frame, inner, state),
     }
 }
@@ -556,12 +598,63 @@ fn draw_choose_mode(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
     );
 }
 
-fn draw_local_form(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
+fn draw_local_server_form(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
             Constraint::Length(2),
+            Constraint::Length(2),
+            Constraint::Min(2),
+            Constraint::Length(2),
+        ])
+        .split(area);
+
+    let header = Paragraph::new(Line::from(vec![
+        Span::styled(
+            "Step 1/2 — Local Server Setup",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "  — daemon ID and local HTTP bind address",
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
+    frame.render_widget(header, rows[0]);
+
+    let fields: [(&str, &TextEditor); 2] = [
+        ("Server ID   ", &state.local_id),
+        ("Listen Addr ", &state.local_addr),
+    ];
+
+    let mut cursor_target: Option<(u16, u16)> = None;
+    for (idx, (label, editor)) in fields.iter().enumerate() {
+        let focused = state.local_server_focus == idx && !state.busy;
+        if let Some(pos) = render_field_row(frame, rows[idx + 1], label, editor, false, "", focused)
+        {
+            cursor_target = Some(pos);
+        }
+    }
+
+    render_status_and_footer(
+        frame,
+        rows[3],
+        rows[4],
+        state,
+        "Tab/Up/Down field | Enter next (model setup) | Esc back",
+    );
+
+    if let Some((cx, cy)) = cursor_target {
+        frame.set_cursor_position((cx, cy));
+    }
+}
+
+fn draw_local_model_form(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
             Constraint::Length(2),
             Constraint::Length(2),
             Constraint::Length(2),
@@ -575,26 +668,34 @@ fn draw_local_form(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
 
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
-            "Local Server Setup",
+            "Step 2/2 — Default Model Setup",
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "  — starts daemon & boots `@fathom` agent in `#lobby`",
+            format!(
+                "  — `{}` ({})",
+                state.local_id.as_str().trim(),
+                state.local_addr.as_str().trim()
+            ),
             Style::default().fg(Color::DarkGray),
         ),
     ]));
     frame.render_widget(header, rows[0]);
 
-    let preset_style = if state.local_focus == 0 {
+    let preset_style = if state.local_model_focus == 0 {
         Style::default()
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::Cyan)
     };
-    let preset_prefix = if state.local_focus == 0 { "▶ " } else { "  " };
+    let preset_prefix = if state.local_model_focus == 0 {
+        "▶ "
+    } else {
+        "  "
+    };
     let preset_line = Paragraph::new(Line::from(vec![
         Span::styled(format!("{preset_prefix}Preset: "), preset_style),
         Span::styled(format!("< {} >", state.preset.label()), preset_style),
@@ -617,9 +718,7 @@ fn draw_local_form(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
         ""
     };
 
-    let fields: [(&str, &TextEditor, bool, &str); 6] = [
-        ("Server ID   ", &state.local_id, false, ""),
-        ("Listen Addr ", &state.local_addr, false, ""),
+    let fields: [(&str, &TextEditor, bool, &str); 4] = [
         ("Base URL    ", &state.base_url, false, ""),
         ("Model Name  ", &state.model, false, ""),
         ("API Key Env ", &state.api_key_env, false, env_suffix),
@@ -633,7 +732,7 @@ fn draw_local_form(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
 
     for (idx, (label, editor, masked, suffix)) in fields.iter().enumerate() {
         let focus_idx = idx + 1;
-        let focused = state.local_focus == focus_idx && !state.busy;
+        let focused = state.local_model_focus == focus_idx && !state.busy;
         if let Some(pos) = render_field_row(
             frame,
             rows[idx + 2],
@@ -649,8 +748,8 @@ fn draw_local_form(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
 
     render_status_and_footer(
         frame,
-        rows[8],
-        rows[9],
+        rows[6],
+        rows[7],
         state,
         "Tab/Up/Down field | Enter test & start | Ctrl+S save without test | Ctrl+R reveal | Esc back",
     );
@@ -919,5 +1018,57 @@ pub async fn run_setup_wizard_standalone(home: &Path, allow_cancel: bool) -> Res
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn local_wizard_separates_server_and_model_screens() {
+        let dir = tempdir().expect("tempdir");
+        let mut state = WizardState::new(dir.path(), true);
+        assert_eq!(state.screen, WizardScreen::ChooseMode);
+
+        // Choose "New Local Server" -> lands on Step 1/2 (LocalServerForm).
+        assert!(matches!(
+            handle_wizard_key(&mut state, press(KeyCode::Enter)),
+            WizardCommand::Continue
+        ));
+        assert_eq!(state.screen, WizardScreen::LocalServerForm);
+
+        // Invalid listen address keeps user on Step 1/2 with error_msg.
+        state.local_addr.set_text("not-an-addr");
+        assert!(matches!(
+            handle_wizard_key(&mut state, press(KeyCode::Enter)),
+            WizardCommand::Continue
+        ));
+        assert_eq!(state.screen, WizardScreen::LocalServerForm);
+        assert!(state.error_msg.is_some());
+
+        // Valid address advances to Step 2/2 (LocalModelForm).
+        state.local_addr.set_text("127.0.0.1:7755");
+        assert!(matches!(
+            handle_wizard_key(&mut state, press(KeyCode::Enter)),
+            WizardCommand::Continue
+        ));
+        assert_eq!(state.screen, WizardScreen::LocalModelForm);
+
+        // Preset switching on focus=0 updates model defaults cleanly.
+        assert_eq!(state.local_model_focus, 0);
+        let _ = handle_wizard_key(&mut state, press(KeyCode::Right));
+        assert_eq!(state.preset, ModelPreset::OpenAi);
+        assert_eq!(state.model.as_str(), "gpt-4.1-mini");
+
+        // Esc returns to Step 1/2 preserving entered server values.
+        let _ = handle_wizard_key(&mut state, press(KeyCode::Esc));
+        assert_eq!(state.screen, WizardScreen::LocalServerForm);
+        assert_eq!(state.local_addr.as_str(), "127.0.0.1:7755");
     }
 }
