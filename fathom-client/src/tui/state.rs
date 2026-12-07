@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use fathom_protocol::{
-    ActorId, ActorRecord, Execution, ExecutionId, ExecutionStatus, MeResponse, Room, RoomEvent,
-    RoomEventKind, RoomId, RoomMessageSearchHit,
+    ActorId, ActorRecord, AgentActivity, AgentActivityPhase, Execution, ExecutionId,
+    ExecutionStatus, MeResponse, Room, RoomEvent, RoomEventKind, RoomId, RoomMessageSearchHit,
 };
 
 use crate::registry::{ServerTarget, load_client_registry};
 use crate::text::TextEditor;
-use crate::util::format_event_line;
+use crate::util::{format_event_line, now_unix_ms};
 use crate::wizard::WizardState;
 
 const MAX_CONVERSATION_ITEMS: usize = 2_000;
@@ -136,6 +137,21 @@ pub enum ConversationItem {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveAgentActivity {
+    pub actor_id: ActorId,
+    pub phase: AgentActivityPhase,
+    pub detail: Option<String>,
+    pub started_at_unix_ms: i64,
+    pub started_instant: Instant,
+}
+
+impl LiveAgentActivity {
+    pub fn elapsed_secs(&self) -> u64 {
+        self.started_instant.elapsed().as_secs()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RoomState {
     pub room: Room,
@@ -145,6 +161,7 @@ pub struct RoomState {
     pub conversation: Vec<ConversationItem>,
     pub events: Vec<String>,
     pub executions: BTreeMap<ExecutionId, Execution>,
+    pub agent_activities: BTreeMap<ActorId, LiveAgentActivity>,
     pub search_query: String,
     pub search_hits: Vec<RoomMessageSearchHit>,
     pub searching: bool,
@@ -165,6 +182,7 @@ impl RoomState {
             conversation: Vec::new(),
             events: Vec::new(),
             executions: BTreeMap::new(),
+            agent_activities: BTreeMap::new(),
             search_query: String::new(),
             search_hits: Vec::new(),
             searching: false,
@@ -200,6 +218,38 @@ impl RoomState {
             label: msg,
         });
         trim_vec(&mut self.conversation, MAX_CONVERSATION_ITEMS);
+    }
+
+    pub fn apply_agent_activity(&mut self, activity: AgentActivity) {
+        if activity.phase == AgentActivityPhase::Idle {
+            self.agent_activities.remove(&activity.actor_id);
+            return;
+        }
+        let started_instant = match self.agent_activities.get(&activity.actor_id) {
+            Some(existing) if existing.started_at_unix_ms == activity.started_at_unix_ms => {
+                existing.started_instant
+            }
+            _ => {
+                let age_ms = (now_unix_ms() - activity.started_at_unix_ms).max(0) as u64;
+                let now = Instant::now();
+                now.checked_sub(Duration::from_millis(age_ms))
+                    .unwrap_or(now)
+            }
+        };
+        self.agent_activities.insert(
+            activity.actor_id.clone(),
+            LiveAgentActivity {
+                actor_id: activity.actor_id,
+                phase: activity.phase,
+                detail: activity.detail,
+                started_at_unix_ms: activity.started_at_unix_ms,
+                started_instant,
+            },
+        );
+    }
+
+    pub fn clear_agent_activities(&mut self) {
+        self.agent_activities.clear();
     }
 }
 
@@ -255,6 +305,7 @@ pub struct WorkbenchState {
     pub input: TextEditor,
     pub status_line: String,
     pub overlay: Option<Overlay>,
+    pub started_at: Instant,
 }
 
 impl WorkbenchState {
@@ -284,6 +335,7 @@ impl WorkbenchState {
             input: TextEditor::new(),
             status_line: "connecting...".to_string(),
             overlay: None,
+            started_at: Instant::now(),
         }
     }
 
@@ -366,7 +418,36 @@ impl WorkbenchState {
 
     pub fn set_server_status(&mut self, server_id: &str, status: ServerConnStatus) {
         if let Some(srv) = self.servers.get_mut(server_id) {
+            let disconnected = matches!(
+                status,
+                ServerConnStatus::Stopped | ServerConnStatus::Error(_)
+            );
             srv.status = status;
+            if disconnected {
+                for room_state in srv.rooms.values_mut() {
+                    room_state.clear_agent_activities();
+                }
+            }
+        }
+    }
+
+    pub fn apply_agent_activity(&mut self, key: &RoomKey, activity: AgentActivity) {
+        if let Some(room_state) = self
+            .servers
+            .get_mut(&key.server_id)
+            .and_then(|srv| srv.rooms.get_mut(&key.room_id))
+        {
+            room_state.apply_agent_activity(activity);
+        }
+    }
+
+    pub fn clear_room_activities(&mut self, key: &RoomKey) {
+        if let Some(room_state) = self
+            .servers
+            .get_mut(&key.server_id)
+            .and_then(|srv| srv.rooms.get_mut(&key.room_id))
+        {
+            room_state.clear_agent_activities();
         }
     }
 
@@ -956,5 +1037,108 @@ mod tests {
             Some(SlashCommand::ServerStop(Some("work".to_string())))
         );
         assert_eq!(parse_slash_command("hello team"), None);
+    }
+
+    #[test]
+    fn tracks_agent_activities_and_clears_on_idle_or_disconnect() {
+        let mut state = WorkbenchState::new(WorkbenchOptions {
+            home: None,
+            initial_servers: vec![ServerTarget {
+                id: "local".to_string(),
+                server_url: "http://127.0.0.1:7700".to_string(),
+                token: "t1".to_string(),
+                actor_id: None,
+                origin: crate::registry::ServerOrigin::Remote,
+            }],
+            initial_room: None,
+        });
+        state.sync_server_metadata(
+            "local",
+            make_me("admin"),
+            Vec::new(),
+            vec![make_room("lobby"), make_room("dev")],
+            Vec::new(),
+        );
+
+        let lobby = RoomKey::new("local", RoomId::new("lobby"));
+        let dev = RoomKey::new("local", RoomId::new("dev"));
+        let started_ms = now_unix_ms() - 5_000;
+        let fathom = ActorId::new("fathom");
+
+        state.apply_agent_activity(
+            &lobby,
+            AgentActivity {
+                room_id: RoomId::new("lobby"),
+                actor_id: fathom.clone(),
+                phase: AgentActivityPhase::Thinking,
+                detail: None,
+                started_at_unix_ms: started_ms,
+            },
+        );
+        let initial_instant = state.servers["local"].rooms[&RoomId::new("lobby")].agent_activities
+            [&fathom]
+            .started_instant;
+        assert!(
+            state.servers["local"].rooms[&RoomId::new("lobby")].agent_activities[&fathom]
+                .elapsed_secs()
+                >= 4
+        );
+
+        // Transitioning within the same turn preserves started_instant monotonically.
+        state.apply_agent_activity(
+            &lobby,
+            AgentActivity {
+                room_id: RoomId::new("lobby"),
+                actor_id: fathom.clone(),
+                phase: AgentActivityPhase::RunningTools,
+                detail: Some("filesystem__read".to_string()),
+                started_at_unix_ms: started_ms,
+            },
+        );
+        let updated =
+            &state.servers["local"].rooms[&RoomId::new("lobby")].agent_activities[&fathom];
+        assert_eq!(updated.phase, AgentActivityPhase::RunningTools);
+        assert_eq!(updated.detail.as_deref(), Some("filesystem__read"));
+        assert_eq!(updated.started_instant, initial_instant);
+
+        // Idle clears that actor's activity.
+        state.apply_agent_activity(
+            &lobby,
+            AgentActivity {
+                room_id: RoomId::new("lobby"),
+                actor_id: fathom.clone(),
+                phase: AgentActivityPhase::Idle,
+                detail: None,
+                started_at_unix_ms: now_unix_ms(),
+            },
+        );
+        assert!(
+            state.servers["local"].rooms[&RoomId::new("lobby")]
+                .agent_activities
+                .is_empty()
+        );
+
+        // Disconnecting server clears active indicators on every room of that server.
+        state.apply_agent_activity(
+            &dev,
+            AgentActivity {
+                room_id: RoomId::new("dev"),
+                actor_id: fathom,
+                phase: AgentActivityPhase::Compacting,
+                detail: None,
+                started_at_unix_ms: now_unix_ms(),
+            },
+        );
+        state.set_server_status("local", ServerConnStatus::Stopped);
+        assert!(
+            state.servers["local"].rooms[&RoomId::new("dev")]
+                .agent_activities
+                .is_empty()
+        );
+
+        assert_eq!(crate::tui::render::format_elapsed(0), "0s");
+        assert_eq!(crate::tui::render::format_elapsed(45), "45s");
+        assert_eq!(crate::tui::render::format_elapsed(65), "1m 05s");
+        assert_eq!(crate::tui::render::format_elapsed(3725), "1h 02m");
     }
 }

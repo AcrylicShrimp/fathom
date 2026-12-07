@@ -452,11 +452,14 @@ impl SseFrameParser {
 #[cfg(test)]
 mod tests {
     use super::{SseFrameParser, resolve_responses_url};
-    use fathom_protocol::{ActorId, EventId, RoomEvent, RoomEventKind, RoomId, RoomStreamFrame};
+    use fathom_protocol::{
+        ActorId, AgentActivity, AgentActivityPhase, EventId, RoomEvent, RoomEventKind, RoomId,
+        RoomStreamFrame,
+    };
 
     #[test]
     fn sse_parser_handles_partial_chunks_and_keepalives() {
-        let frame = RoomStreamFrame::Event {
+        let event_frame = RoomStreamFrame::Event {
             event: RoomEvent {
                 room_id: RoomId::new("lobby"),
                 seq: 1,
@@ -470,14 +473,26 @@ mod tests {
                 },
             },
         };
-        let encoded = serde_json::to_string(&frame).expect("encode");
-        let full = format!(": keepalive\n\nevent: room_event\ndata: {encoded}\n\n");
+        let activity_frame = RoomStreamFrame::Activity {
+            activity: AgentActivity {
+                room_id: RoomId::new("lobby"),
+                actor_id: ActorId::new("fathom"),
+                phase: AgentActivityPhase::Thinking,
+                detail: None,
+                started_at_unix_ms: 1234,
+            },
+        };
+        let encoded_event = serde_json::to_string(&event_frame).expect("encode event");
+        let encoded_activity = serde_json::to_string(&activity_frame).expect("encode activity");
+        let full = format!(
+            ": keepalive\n\nevent: room_event\ndata: {encoded_activity}\n\nevent: room_event\ndata: {encoded_event}\n\n"
+        );
         let split = full.len() / 2;
 
         let mut parser = SseFrameParser::default();
-        assert!(parser.push_chunk(&full[..split]).is_empty());
-        let parsed = parser.push_chunk(&full[split..]);
-        assert_eq!(parsed, vec![frame]);
+        let mut parsed = parser.push_chunk(&full[..split]);
+        parsed.extend(parser.push_chunk(&full[split..]));
+        assert_eq!(parsed, vec![activity_frame, event_frame]);
     }
 
     #[test]

@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fathom_protocol::{
-    ActorRecord, Execution, ExecutionId, ExecutionPayloadSlice, MeResponse, Room, RoomEvent,
-    RoomId, RoomMessageSearchHit, RoomStreamFrame,
+    ActorRecord, AgentActivity, Execution, ExecutionId, ExecutionPayloadSlice, MeResponse, Room,
+    RoomEvent, RoomId, RoomMessageSearchHit, RoomStreamFrame,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
@@ -37,6 +37,13 @@ pub enum UiEvent {
     RoomLiveEvent {
         key: RoomKey,
         event: RoomEvent,
+    },
+    RoomAgentActivity {
+        key: RoomKey,
+        activity: AgentActivity,
+    },
+    RoomActivityCleared {
+        key: RoomKey,
     },
     RoomNotice {
         key: RoomKey,
@@ -336,6 +343,18 @@ async fn run_room_stream_worker(
                         });
                     }
                 }
+                StreamUpdate::Frame(RoomStreamFrame::Activity { activity }) => {
+                    if ui_tx
+                        .send(UiEvent::RoomAgentActivity {
+                            key: key.clone(),
+                            activity,
+                        })
+                        .is_err()
+                    {
+                        stream_task.abort();
+                        return;
+                    }
+                }
                 StreamUpdate::Frame(RoomStreamFrame::Lagged { skipped }) => {
                     let _ = ui_tx.send(UiEvent::RoomNotice {
                         key: key.clone(),
@@ -353,6 +372,7 @@ async fn run_room_stream_worker(
         }
 
         stream_task.abort();
+        let _ = ui_tx.send(UiEvent::RoomActivityCleared { key: key.clone() });
         if !received_any {
             backoff_ms = (backoff_ms * 2).min(5_000);
         }

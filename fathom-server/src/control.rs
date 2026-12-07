@@ -1,27 +1,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use arc_swap::ArcSwap;
 use fathom_protocol::{
-    Actor, ActorId, ActorRecord, ActorTokenMetadata, AppendMemoryInboxRequest, ApplyConfigRequest,
-    ArchiveMemoryInboxRequest, ArchiveMemoryInboxResponse, CancelExecutionResponse,
-    CommitConfigGenerationRequest, CommitConfigGenerationResponse, CompactRoomRequest,
-    CompactRoomResponse, CompactionTrigger, ConfigGeneration, ConfigGenerationStatus,
-    ConfigPayload, CreateActorRequest, CreateMemoryStoreRequest, CreateProjectRequest,
-    CreateRoomRequest, CreateScheduleRequest, CreateWorkspaceRequest, DeleteManagedAgentRequest,
-    Execution, ExecutionId, ExecutionMode, ExecutionPayloadSlice, ExecutionStatus,
-    IssueTokenRequest, IssueTokenResponse, ListActorsResponse, ListConfigGenerationsResponse,
-    MeResponse, MemoryArchiveHit, MemoryCuratedEntry, MemoryId, MemoryInboxItem, MemoryStore,
-    Project, ProjectId, RollbackConfigRequest, Room, RoomEvent, RoomEventKind, RoomId,
-    RoomMessageSearchHit, SYSTEM_FRICTION_MEMORY_ID, Schedule, ScheduleId, ScheduleRun,
+    Actor, ActorId, ActorRecord, ActorTokenMetadata, AgentActivity, AgentActivityPhase,
+    AppendMemoryInboxRequest, ApplyConfigRequest, ArchiveMemoryInboxRequest,
+    ArchiveMemoryInboxResponse, CancelExecutionResponse, CommitConfigGenerationRequest,
+    CommitConfigGenerationResponse, CompactRoomRequest, CompactRoomResponse, CompactionTrigger,
+    ConfigGeneration, ConfigGenerationStatus, ConfigPayload, CreateActorRequest,
+    CreateMemoryStoreRequest, CreateProjectRequest, CreateRoomRequest, CreateScheduleRequest,
+    CreateWorkspaceRequest, DeleteManagedAgentRequest, Execution, ExecutionId, ExecutionMode,
+    ExecutionPayloadSlice, ExecutionStatus, IssueTokenRequest, IssueTokenResponse,
+    ListActorsResponse, ListConfigGenerationsResponse, MeResponse, MemoryArchiveHit,
+    MemoryCuratedEntry, MemoryId, MemoryInboxItem, MemoryStore, Project, ProjectId,
+    RollbackConfigRequest, Room, RoomEvent, RoomEventKind, RoomId, RoomMessageSearchHit,
+    RoomStreamFrame, SYSTEM_FRICTION_MEMORY_ID, Schedule, ScheduleId, ScheduleRun,
     ScheduleRunOutcome, TokenId, UpdateActorRequest, UpdateMemoryStoreRequest,
     UpdateScheduleRequest, UpsertManagedAgentRequest, UpsertMemoryCuratedRequest, Workspace,
     WorkspaceId,
 };
 use serde_json::json;
-use tokio::sync::{Notify, RwLock, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::config::{
     ConfigSnapshot, DEFAULT_ADMIN_ACTOR_ID, compile_snapshot, requires_restart,
@@ -75,7 +76,8 @@ pub struct ControlPlane {
     store: Store,
     snapshot: Arc<ArcSwap<ConfigSnapshot>>,
     config_commit_lock: Arc<Mutex<()>>,
-    room_channels: Arc<RwLock<BTreeMap<RoomId, broadcast::Sender<RoomEvent>>>>,
+    room_channels: Arc<RwLock<BTreeMap<RoomId, broadcast::Sender<RoomStreamFrame>>>>,
+    room_activities: Arc<Mutex<BTreeMap<RoomId, BTreeMap<ActorId, AgentActivity>>>>,
     room_membership_rev: Arc<AtomicU64>,
     runtime_tx: Arc<OnceLock<mpsc::UnboundedSender<RuntimeSignal>>>,
     scheduler_notify: Arc<Notify>,
@@ -97,6 +99,7 @@ impl ControlPlane {
                 snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
                 config_commit_lock: Arc::new(Mutex::new(())),
                 room_channels: Arc::new(RwLock::new(BTreeMap::new())),
+                room_activities: Arc::new(Mutex::new(BTreeMap::new())),
                 room_membership_rev: Arc::new(AtomicU64::new(1)),
                 runtime_tx: Arc::new(OnceLock::new()),
                 scheduler_notify: Arc::new(Notify::new()),
@@ -637,13 +640,90 @@ impl ControlPlane {
         &self,
         caller: &ActorId,
         room_id: &RoomId,
-    ) -> Result<broadcast::Receiver<RoomEvent>, AppError> {
+    ) -> Result<(Vec<RoomStreamFrame>, broadcast::Receiver<RoomStreamFrame>), AppError> {
         self.authorize(caller, "rooms.stream", Some(room_id.as_str()))?;
         let _ = self
             .store
             .with_conn(|conn| store_rooms::get_room(conn, room_id))?;
-        let tx = self.ensure_room_channel(room_id).await;
-        Ok(tx.subscribe())
+        let tx = self.ensure_room_channel(room_id);
+        let rx = tx.subscribe();
+        let initial_frames = {
+            let guard = self
+                .room_activities
+                .lock()
+                .map_err(|_| AppError::Internal("room activities lock poisoned".to_string()))?;
+            guard
+                .get(room_id)
+                .map(|actors| {
+                    actors
+                        .values()
+                        .cloned()
+                        .map(|activity| RoomStreamFrame::Activity { activity })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Ok((initial_frames, rx))
+    }
+
+    pub fn set_agent_activity(
+        &self,
+        room_id: &RoomId,
+        actor_id: &ActorId,
+        phase: AgentActivityPhase,
+        detail: Option<String>,
+    ) {
+        let Ok(mut guard) = self.room_activities.lock() else {
+            return;
+        };
+        let frame = if phase == AgentActivityPhase::Idle {
+            let existed = match guard.get_mut(room_id) {
+                Some(actors) => {
+                    let removed = actors.remove(actor_id).is_some();
+                    if actors.is_empty() {
+                        guard.remove(room_id);
+                    }
+                    removed
+                }
+                None => false,
+            };
+            if !existed {
+                return;
+            }
+            RoomStreamFrame::Activity {
+                activity: AgentActivity {
+                    room_id: room_id.clone(),
+                    actor_id: actor_id.clone(),
+                    phase: AgentActivityPhase::Idle,
+                    detail: None,
+                    started_at_unix_ms: now_unix_ms(),
+                },
+            }
+        } else {
+            let actors = guard.entry(room_id.clone()).or_default();
+            let started_at_unix_ms = match actors.get(actor_id) {
+                Some(existing) if existing.phase == phase && existing.detail == detail => {
+                    return;
+                }
+                Some(existing) => existing.started_at_unix_ms,
+                None => now_unix_ms(),
+            };
+            let activity = AgentActivity {
+                room_id: room_id.clone(),
+                actor_id: actor_id.clone(),
+                phase,
+                detail,
+                started_at_unix_ms,
+            };
+            actors.insert(actor_id.clone(), activity.clone());
+            RoomStreamFrame::Activity { activity }
+        };
+
+        if let Ok(ch_guard) = self.room_channels.read()
+            && let Some(tx) = ch_guard.get(room_id)
+        {
+            let _ = tx.send(frame);
+        }
     }
 
     pub fn compact_room(
@@ -1549,14 +1629,16 @@ impl ControlPlane {
         self.notify_runtime(RuntimeSignal::ConfigSwapped { gen_id });
     }
 
-    async fn ensure_room_channel(&self, room_id: &RoomId) -> broadcast::Sender<RoomEvent> {
+    fn ensure_room_channel(&self, room_id: &RoomId) -> broadcast::Sender<RoomStreamFrame> {
+        if let Ok(guard) = self.room_channels.read()
+            && let Some(tx) = guard.get(room_id)
         {
-            let guard = self.room_channels.read().await;
-            if let Some(tx) = guard.get(room_id) {
-                return tx.clone();
-            }
+            return tx.clone();
         }
-        let mut guard = self.room_channels.write().await;
+        let mut guard = self
+            .room_channels
+            .write()
+            .expect("room channels write lock");
         guard
             .entry(room_id.clone())
             .or_insert_with(|| broadcast::channel(ROOM_BROADCAST_CAPACITY).0)
@@ -1567,13 +1649,16 @@ impl ControlPlane {
         if events.is_empty() {
             return;
         }
-        let tx = {
-            let guard = self.room_channels.read().await;
-            guard.get(room_id).cloned()
-        };
+        let tx = self
+            .room_channels
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(room_id).cloned());
         if let Some(tx) = tx {
             for event in events {
-                let _ = tx.send(event.clone());
+                let _ = tx.send(RoomStreamFrame::Event {
+                    event: event.clone(),
+                });
             }
         }
         self.notify_runtime(RuntimeSignal::RoomEventsCommitted {

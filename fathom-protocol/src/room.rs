@@ -217,9 +217,29 @@ pub struct SearchRoomEventsResponse {
     pub hits: Vec<RoomMessageSearchHit>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentActivityPhase {
+    Thinking,
+    RunningTools,
+    Compacting,
+    Idle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentActivity {
+    pub room_id: RoomId,
+    pub actor_id: ActorId,
+    pub phase: AgentActivityPhase,
+    #[serde(default)]
+    pub detail: Option<String>,
+    pub started_at_unix_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
 pub enum RoomStreamFrame {
     Event { event: RoomEvent },
+    Activity { activity: AgentActivity },
     Lagged { skipped: u64 },
 }

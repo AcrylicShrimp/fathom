@@ -134,21 +134,26 @@ pub async fn stream_room_sse(
     Sse<impl futures_util::Stream<Item = Result<Event, Infallible>> + Send + 'static>,
     AppError,
 > {
-    let rx = control.subscribe_room(&caller, &room_id).await?;
-    let stream = BroadcastStream::new(rx).filter_map(|item| {
+    let (initial_frames, rx) = control.subscribe_room(&caller, &room_id).await?;
+    let initial = tokio_stream::iter(initial_frames).filter_map(frame_to_sse_event);
+    let live = BroadcastStream::new(rx).filter_map(|item| {
         let frame = match item {
-            Ok(event) => RoomStreamFrame::Event { event },
+            Ok(frame) => frame,
             Err(BroadcastStreamRecvError::Lagged(skipped)) => RoomStreamFrame::Lagged { skipped },
         };
-        serde_json::to_string(&frame)
-            .ok()
-            .map(|payload| Ok(Event::default().event("room_event").data(payload)))
+        frame_to_sse_event(frame)
     });
-    Ok(Sse::new(stream).keep_alive(
+    Ok(Sse::new(initial.chain(live)).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("keepalive"),
     ))
+}
+
+fn frame_to_sse_event(frame: RoomStreamFrame) -> Option<Result<Event, Infallible>> {
+    serde_json::to_string(&frame)
+        .ok()
+        .map(|payload| Ok(Event::default().event("room_event").data(payload)))
 }
 
 pub async fn stream_room_ws(
@@ -157,19 +162,28 @@ pub async fn stream_room_ws(
     Path(room_id): Path<RoomId>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
-    let rx = control.subscribe_room(&caller, &room_id).await?;
-    Ok(ws.on_upgrade(move |socket| serve_ws(socket, rx)))
+    let (initial_frames, rx) = control.subscribe_room(&caller, &room_id).await?;
+    Ok(ws.on_upgrade(move |socket| serve_ws(socket, initial_frames, rx)))
 }
 
 async fn serve_ws(
     mut socket: WebSocket,
-    mut rx: tokio::sync::broadcast::Receiver<fathom_protocol::RoomEvent>,
+    initial_frames: Vec<RoomStreamFrame>,
+    mut rx: tokio::sync::broadcast::Receiver<RoomStreamFrame>,
 ) {
+    for frame in initial_frames {
+        let Ok(text) = serde_json::to_string(&frame) else {
+            continue;
+        };
+        if socket.send(Message::Text(text.into())).await.is_err() {
+            return;
+        }
+    }
     loop {
         tokio::select! {
             item = rx.recv() => {
                 let frame = match item {
-                    Ok(event) => RoomStreamFrame::Event { event },
+                    Ok(frame) => frame,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         RoomStreamFrame::Lagged { skipped }
                     }

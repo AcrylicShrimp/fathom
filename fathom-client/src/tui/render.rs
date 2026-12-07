@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::time::Instant;
 
-use fathom_protocol::{ActorId, ActorRecord, ExecutionStatus};
+use fathom_protocol::{ActorId, ActorRecord, AgentActivityPhase, ExecutionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -13,7 +14,7 @@ use crate::tui::state::{
     CenterTab, ConversationItem, ExecutionViewerState, FocusPane, Overlay, PayloadStream,
     RoomState, ServerConnStatus, SidebarRow, WorkbenchState,
 };
-use crate::util::format_hhmm;
+use crate::util::{format_hhmm, now_unix_ms};
 use crate::wizard::draw_wizard;
 
 #[derive(Debug, Clone, Copy)]
@@ -21,6 +22,7 @@ pub struct LayoutGeometry {
     pub sidebar_area: Option<Rect>,
     pub center_header: Rect,
     pub center_body: Rect,
+    pub center_activity: Rect,
     pub center_input: Rect,
     pub center_footer: Rect,
     pub inspector_area: Option<Rect>,
@@ -71,6 +73,7 @@ pub fn compute_layout_and_scroll(area: Rect, state: &mut WorkbenchState) -> Layo
         .constraints([
             Constraint::Length(2),
             Constraint::Min(5),
+            Constraint::Length(1),
             Constraint::Length(input_box_h),
             Constraint::Length(1),
         ])
@@ -117,8 +120,9 @@ pub fn compute_layout_and_scroll(area: Rect, state: &mut WorkbenchState) -> Layo
         sidebar_area,
         center_header: center_rows[0],
         center_body: center_rows[1],
-        center_input: center_rows[2],
-        center_footer: center_rows[3],
+        center_activity: center_rows[2],
+        center_input: center_rows[3],
+        center_footer: center_rows[4],
         inspector_area,
         conv_max_scroll,
         events_max_scroll,
@@ -134,8 +138,9 @@ fn empty_geom(
         sidebar_area,
         center_header: center_rows[0],
         center_body: center_rows[1],
-        center_input: center_rows[2],
-        center_footer: center_rows[3],
+        center_activity: center_rows[2],
+        center_input: center_rows[3],
+        center_footer: center_rows[4],
         inspector_area,
         conv_max_scroll: 0,
         events_max_scroll: 0,
@@ -149,6 +154,7 @@ pub fn draw_workbench(frame: &mut Frame<'_>, geom: &LayoutGeometry, state: &Work
 
     draw_center_header(frame, geom.center_header, state);
     draw_center_body(frame, geom.center_body, state);
+    draw_activity_bar(frame, geom.center_activity, state);
     draw_input_box(frame, geom.center_input, state);
     draw_footer(frame, geom.center_footer, state);
 
@@ -241,11 +247,26 @@ fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, state: &WorkbenchState) {
                 };
                 let is_active = state.active.as_ref() == Some(key);
                 let active_execs = rs.active_execution_count();
+                let active_agents = rs.agent_activities.len();
                 let mut badges = String::new();
                 if rs.unread > 0 {
                     badges.push_str(&format!(" ({})", rs.unread));
                 }
-                if active_execs > 0 {
+                if active_agents == 1
+                    && let Some(only) = rs.agent_activities.values().next()
+                {
+                    badges.push_str(&format!(
+                        " {}{}",
+                        spinner_frame(state.started_at),
+                        format_elapsed(only.elapsed_secs())
+                    ));
+                } else if active_agents > 1 {
+                    badges.push_str(&format!(
+                        " {}{}",
+                        spinner_frame(state.started_at),
+                        active_agents
+                    ));
+                } else if active_execs > 0 {
                     badges.push_str(&format!(" ⚡{active_execs}"));
                 }
                 let prefix = if is_active { " ▶ #" } else { "   #" };
@@ -271,6 +292,8 @@ fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, state: &WorkbenchState) {
                 if !badges.is_empty() {
                     let badge_style = if rs.unread > 0 {
                         Style::default().fg(Color::Yellow)
+                    } else if active_agents > 0 {
+                        Style::default().fg(Color::Cyan)
                     } else {
                         Style::default().fg(Color::Magenta)
                     };
@@ -322,6 +345,15 @@ fn draw_center_header(frame: &mut Frame<'_>, area: Rect, state: &WorkbenchState)
         } else {
             String::new()
         };
+        let agent_tag = if !rs.agent_activities.is_empty() {
+            format!(
+                " | {} {} active",
+                spinner_frame(state.started_at),
+                rs.agent_activities.len()
+            )
+        } else {
+            String::new()
+        };
         let status_tag = match &srv.status {
             ServerConnStatus::Connected => String::new(),
             ServerConnStatus::Connecting => " [connecting]".to_string(),
@@ -330,7 +362,7 @@ fn draw_center_header(frame: &mut Frame<'_>, area: Rect, state: &WorkbenchState)
         };
 
         let left = format!(
-            " {} / #{}{}  ({} actors){ws}{exec_tag}{status_tag}",
+            " {} / #{}{}  ({} actors){ws}{agent_tag}{exec_tag}{status_tag}",
             key.server_id,
             key.room_id,
             title_suffix,
@@ -633,6 +665,93 @@ fn build_search_lines(rs: &RoomState, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
+fn draw_activity_bar(frame: &mut Frame<'_>, area: Rect, state: &WorkbenchState) {
+    let width = area.width as usize;
+    if width == 0 {
+        return;
+    }
+
+    let line = if let (Some(srv), Some(rs)) =
+        (state.active_server_state(), state.active_room_state())
+    {
+        let mut segments: Vec<String> = Vec::new();
+        for act in rs.agent_activities.values() {
+            let phase_label = match act.phase {
+                AgentActivityPhase::Thinking => "thinking".to_string(),
+                AgentActivityPhase::RunningTools => match &act.detail {
+                    Some(detail) => format!("running {detail}"),
+                    None => "running tools".to_string(),
+                },
+                AgentActivityPhase::Compacting => "compacting".to_string(),
+                AgentActivityPhase::Idle => "idle".to_string(),
+            };
+            segments.push(format!(
+                "@{} {} ({})",
+                act.actor_id,
+                phase_label,
+                format_elapsed(act.elapsed_secs())
+            ));
+        }
+
+        let now_ms = now_unix_ms();
+        for exec in rs.executions.values() {
+            if exec.status.is_terminal() {
+                continue;
+            }
+            if rs
+                .agent_activities
+                .get(&exec.agent_id)
+                .is_some_and(|act| act.phase == AgentActivityPhase::RunningTools)
+            {
+                continue;
+            }
+            let elapsed_secs = ((now_ms - exec.created_at_unix_ms).max(0) as u64) / 1000;
+            segments.push(format!(
+                "bg @{}·{} ({})",
+                exec.agent_id,
+                exec.action_id,
+                format_elapsed(elapsed_secs)
+            ));
+        }
+
+        if !segments.is_empty() {
+            let spin = spinner_frame(state.started_at);
+            let body = truncate_display_width(&segments.join("  ·  "), width.saturating_sub(3));
+            Line::from(vec![
+                Span::styled(
+                    format!(" {spin} "),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(body, Style::default().fg(Color::Yellow)),
+            ])
+        } else {
+            let (badge, text_style) = match &srv.status {
+                ServerConnStatus::Connected => (" ● idle", Style::default().fg(Color::DarkGray)),
+                ServerConnStatus::Connecting => {
+                    (" ↻ connecting...", Style::default().fg(Color::DarkGray))
+                }
+                ServerConnStatus::Stopped => {
+                    (" ○ server stopped", Style::default().fg(Color::DarkGray))
+                }
+                ServerConnStatus::Error(_) => (" ! disconnected", Style::default().fg(Color::Red)),
+            };
+            Line::from(Span::styled(
+                truncate_display_width(badge, width),
+                text_style,
+            ))
+        }
+    } else {
+        Line::from(Span::styled(
+            " ○ idle",
+            Style::default().fg(Color::DarkGray),
+        ))
+    };
+
+    frame.render_widget(Paragraph::new(line), area);
+}
+
 fn draw_input_box(frame: &mut Frame<'_>, area: Rect, state: &WorkbenchState) {
     let focused = state.focus == FocusPane::Input && state.overlay.is_none();
     let actor_label = state
@@ -731,19 +850,46 @@ fn draw_inspector(frame: &mut Frame<'_>, area: Rect, state: &WorkbenchState) {
             .add_modifier(Modifier::BOLD),
     ))];
     for actor_id in &rs.room.participants {
-        let is_agent = srv
-            .actors
-            .get(actor_id)
-            .is_some_and(|rec| rec.managed_agent.is_some());
-        let suffix = if is_agent { " [agent]" } else { "" };
-        part_lines.push(Line::from(vec![
-            Span::styled(" • ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                truncate_display_width(actor_id.as_str(), width.saturating_sub(4 + suffix.len())),
-                Style::default().fg(color_for_actor(actor_id.as_str())),
-            ),
-            Span::styled(suffix, Style::default().fg(Color::DarkGray)),
-        ]));
+        if let Some(act) = rs.agent_activities.get(actor_id) {
+            let short_phase = match act.phase {
+                AgentActivityPhase::Thinking => "thinking",
+                AgentActivityPhase::RunningTools => "tools",
+                AgentActivityPhase::Compacting => "compact",
+                AgentActivityPhase::Idle => "idle",
+            };
+            let suffix = format!(" {} {}", short_phase, format_elapsed(act.elapsed_secs()));
+            part_lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {} ", spinner_frame(state.started_at)),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::styled(
+                    truncate_display_width(
+                        actor_id.as_str(),
+                        width.saturating_sub(4 + suffix.len()),
+                    ),
+                    Style::default().fg(color_for_actor(actor_id.as_str())),
+                ),
+                Span::styled(suffix, Style::default().fg(Color::Yellow)),
+            ]));
+        } else {
+            let is_agent = srv
+                .actors
+                .get(actor_id)
+                .is_some_and(|rec| rec.managed_agent.is_some());
+            let suffix = if is_agent { " [agent]" } else { "" };
+            part_lines.push(Line::from(vec![
+                Span::styled(" • ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    truncate_display_width(
+                        actor_id.as_str(),
+                        width.saturating_sub(4 + suffix.len()),
+                    ),
+                    Style::default().fg(color_for_actor(actor_id.as_str())),
+                ),
+                Span::styled(suffix, Style::default().fg(Color::DarkGray)),
+            ]));
+        }
     }
     frame.render_widget(Paragraph::new(part_lines), sections[0]);
 
@@ -974,6 +1120,22 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
     ];
     let rendered: Vec<Line<'static>> = help_lines.into_iter().map(Line::from).collect();
     frame.render_widget(Paragraph::new(rendered).wrap(Wrap { trim: false }), inner);
+}
+
+fn spinner_frame(started_at: Instant) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let idx = (started_at.elapsed().as_millis() / 100) as usize % FRAMES.len();
+    FRAMES[idx]
+}
+
+pub(crate) fn format_elapsed(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
 }
 
 fn execution_status_badge(status: ExecutionStatus) -> (&'static str, Color) {

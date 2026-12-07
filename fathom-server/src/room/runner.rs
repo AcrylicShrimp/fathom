@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use chrono::DateTime;
 use fathom_capability_domain::{ActionError, CapabilityActionResult, CapabilityDomainContext};
 use fathom_protocol::{
-    ActorId, CompactionTrigger, ExecutionId, ExecutionMode, ExecutionStatus, ManagedAgent,
-    MessageId, ModelProfile, RoomEventKind, RoomId, Schedule, ScheduleRunOutcome,
+    ActorId, AgentActivityPhase, CompactionTrigger, ExecutionId, ExecutionMode, ExecutionStatus,
+    ManagedAgent, MessageId, ModelProfile, RoomEventKind, RoomId, Schedule, ScheduleRunOutcome,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -292,6 +292,8 @@ impl ManagedAgentRunner {
     }
 
     async fn run_turn(&mut self, scheduled_prompt: Option<&str>) -> TurnSummary {
+        let activity =
+            ActivityGuard::new_idle_on_drop(&self.control, &self.room_id, &self.actor_id);
         let mut semantic_retries = 0usize;
         let mut overflow_retried = false;
         let mut self_compacts_this_turn = 0usize;
@@ -341,6 +343,8 @@ impl ManagedAgentRunner {
                 summary.failure_detail = Some(detail);
                 break;
             };
+
+            activity.set(AgentActivityPhase::Thinking, None);
 
             if let Err(err) = self.sync_epoch() {
                 tracing::warn!(
@@ -498,6 +502,7 @@ impl ManagedAgentRunner {
             let mut started_background = false;
             let mut self_compact_request: Option<Option<String>> = None;
             let mut foreground_settled = 0usize;
+            let mut foreground_action_names: Vec<String> = Vec::new();
             let mut foreground_pending: Vec<(
                 ExecutionId,
                 oneshot::Receiver<CapabilityActionResult>,
@@ -626,6 +631,7 @@ impl ManagedAgentRunner {
                                 self.cancel_map.clone(),
                             );
                         } else {
+                            foreground_action_names.push(inv.action_id.clone());
                             foreground_pending.push((exec.id, reply_rx));
                         }
                     }
@@ -648,6 +654,10 @@ impl ManagedAgentRunner {
             }
 
             if !foreground_pending.is_empty() {
+                activity.set(
+                    AgentActivityPhase::RunningTools,
+                    format_running_tools_detail(&foreground_action_names),
+                );
                 let deadline = Instant::now() + self.config.foreground_wait_budget;
                 for (exec_id, mut reply_rx) in foreground_pending {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -866,6 +876,8 @@ impl ManagedAgentRunner {
             );
             return;
         }
+        let _activity =
+            ActivityGuard::new_idle_on_drop(&self.control, &self.room_id, &self.actor_id);
         let _ = self
             .execute_compaction(&model_profile, trigger, focus.as_deref())
             .await;
@@ -883,6 +895,8 @@ impl ManagedAgentRunner {
             .as_ref()
             .is_some_and(|epoch| epoch.should_soft_compact(&model_profile))
         {
+            let _activity =
+                ActivityGuard::new_idle_on_drop(&self.control, &self.room_id, &self.actor_id);
             let _ = self
                 .execute_compaction(&model_profile, CompactionTrigger::SoftIdle, None)
                 .await;
@@ -903,6 +917,12 @@ impl ManagedAgentRunner {
             return false;
         };
 
+        self.control.set_agent_activity(
+            &self.room_id,
+            &self.actor_id,
+            AgentActivityPhase::Compacting,
+            None,
+        );
         let budget = CompactionBudget::from_profile(profile);
         let (summary_text, fallback_drop) = match summarize_compaction_plan(
             &self.responses,
@@ -1136,5 +1156,53 @@ fn serialize_action_result(
             format!("{}: {}", err.code, err.message),
             err.output.clone(),
         ),
+    }
+}
+
+struct ActivityGuard {
+    control: ControlPlane,
+    room_id: RoomId,
+    actor_id: ActorId,
+}
+
+impl ActivityGuard {
+    fn new_idle_on_drop(control: &ControlPlane, room_id: &RoomId, actor_id: &ActorId) -> Self {
+        Self {
+            control: control.clone(),
+            room_id: room_id.clone(),
+            actor_id: actor_id.clone(),
+        }
+    }
+
+    fn set(&self, phase: AgentActivityPhase, detail: Option<String>) {
+        self.control
+            .set_agent_activity(&self.room_id, &self.actor_id, phase, detail);
+    }
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        self.control.set_agent_activity(
+            &self.room_id,
+            &self.actor_id,
+            AgentActivityPhase::Idle,
+            None,
+        );
+    }
+}
+
+fn format_running_tools_detail(actions: &[String]) -> Option<String> {
+    let mut unique: Vec<&str> = Vec::new();
+    for action in actions {
+        let s = action.as_str();
+        if !unique.contains(&s) {
+            unique.push(s);
+        }
+    }
+    match unique.as_slice() {
+        [] => None,
+        [a] => Some((*a).to_string()),
+        [a, b] => Some(format!("{a}, {b}")),
+        [a, rest @ ..] => Some(format!("{a} (+{} more)", rest.len())),
     }
 }

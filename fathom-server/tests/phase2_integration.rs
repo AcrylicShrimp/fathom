@@ -10,11 +10,12 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use fathom_protocol::{
-    ActorId, AppendRoomEventsRequest, CommitConfigGenerationRequest, CompactRoomRequest,
-    CompactRoomResponse, CompactionTrigger, CreateActorRequest, CreateMemoryStoreRequest,
-    CreateRoomRequest, CreateWorkspaceRequest, ExecutionStatus, MemoryId, MemoryReaders,
-    ModelProfile, RoomEvent, RoomEventKind, RoomId, RoomStreamFrame, RoomVisibilityRule,
-    SYSTEM_FRICTION_MEMORY_ID, UpsertManagedAgentInput, UpsertMemoryCuratedRequest,
+    ActorId, AgentActivity, AgentActivityPhase, AppendRoomEventsRequest,
+    CommitConfigGenerationRequest, CompactRoomRequest, CompactRoomResponse, CompactionTrigger,
+    CreateActorRequest, CreateMemoryStoreRequest, CreateRoomRequest, CreateWorkspaceRequest,
+    ExecutionStatus, MemoryId, MemoryReaders, ModelProfile, RoomEvent, RoomEventKind, RoomId,
+    RoomStreamFrame, RoomVisibilityRule, SYSTEM_FRICTION_MEMORY_ID, UpsertManagedAgentInput,
+    UpsertMemoryCuratedRequest,
 };
 use fathom_server::agent::prompt::PromptEpoch;
 use fathom_server::agent::types::PromptItem;
@@ -3941,6 +3942,297 @@ async fn cross_room_post_message_routes_to_joined_room_without_leaking_and_rejec
             .iter()
             .any(|ev| { matches!(&ev.kind, RoomEventKind::MessagePosted { .. }) })
     );
+
+    server_task.abort();
+}
+
+fn drain_sse_frames(buf: &mut String, chunk: &[u8]) -> Vec<RoomStreamFrame> {
+    buf.push_str(&String::from_utf8_lossy(chunk).replace("\r\n", "\n"));
+    let mut frames = Vec::new();
+    while let Some(pos) = buf.find("\n\n") {
+        let block = buf[..pos].to_string();
+        buf.drain(..pos + 2);
+        let data_lines: Vec<&str> = block
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim_start)
+            .collect();
+        if data_lines.is_empty() {
+            continue;
+        }
+        let payload = data_lines.join("\n");
+        if let Ok(frame) = serde_json::from_str::<RoomStreamFrame>(payload.trim()) {
+            frames.push(frame);
+        }
+    }
+    frames
+}
+
+#[tokio::test]
+async fn room_sse_streams_live_agent_activity_and_initial_snapshot_without_persisting() {
+    let dir = tempdir().expect("tempdir");
+    let ws_root = dir.path().join("repo");
+    std::fs::create_dir_all(&ws_root).expect("create repo dir");
+    std::fs::write(ws_root.join("hello.txt"), "hello world\n").expect("write hello.txt");
+
+    let (mock_url, mock) = MockResponsesServer::start().await;
+    mock.enqueue(
+        "act-model",
+        vec![MockStep::tool(
+            "room__post_message",
+            json!({ "content": "ready" }),
+        )],
+    );
+
+    let started = start_server(ServerOptions::new(
+        dir.path().join("fathom.db"),
+        "127.0.0.1:0".parse().expect("addr"),
+    ))
+    .await
+    .expect("start server");
+    let control = started.control.clone();
+    let base_url = format!("http://{}", started.addr);
+    let admin_token = started.bootstrap_admin_token.clone().expect("admin token");
+    let server_task = tokio::spawn(async move {
+        let _ = started.run().await;
+    });
+
+    configure_mock_models(&control, &mock_url, &[("act-profile", "act-model")]).await;
+    let admin = ActorId::new("admin");
+    let alice = ActorId::new("alice");
+    let builder = ActorId::new("builder");
+
+    control
+        .create_actor(
+            &admin,
+            CreateActorRequest {
+                parent_gen_id: control.snapshot().gen_id,
+                reason: "add alice".to_string(),
+                id: alice.clone(),
+                display_name: "Alice".to_string(),
+                profile: "Human".to_string(),
+                debounce_ms: 0,
+                disabled: false,
+                managed_agent: None,
+            },
+        )
+        .expect("alice");
+    control
+        .create_actor(
+            &admin,
+            CreateActorRequest {
+                parent_gen_id: control.snapshot().gen_id,
+                reason: "add builder".to_string(),
+                id: builder.clone(),
+                display_name: "Builder".to_string(),
+                profile: "Builder".to_string(),
+                debounce_ms: 0,
+                disabled: false,
+                managed_agent: Some(UpsertManagedAgentInput {
+                    soul: "Read files carefully.".to_string(),
+                    model_profile_id: Some("act-profile".to_string()),
+                    capability_domains: std::collections::BTreeSet::from(
+                        ["filesystem".to_string()],
+                    ),
+                }),
+            },
+        )
+        .expect("builder");
+
+    let ws = control
+        .create_workspace(
+            &admin,
+            CreateWorkspaceRequest {
+                id: None,
+                project_id: None,
+                name: "repo".to_string(),
+                root_path: ws_root.display().to_string(),
+            },
+        )
+        .expect("workspace");
+    let room = control
+        .create_room(
+            &admin,
+            CreateRoomRequest {
+                id: Some(RoomId::new("room-activity")),
+                title: "Live Activity".to_string(),
+            },
+        )
+        .expect("room");
+
+    control
+        .append_room_events(
+            &admin,
+            &room.id,
+            vec![
+                RoomEventKind::WorkspaceAttached {
+                    workspace_id: ws.id,
+                    alias: "repo".to_string(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: alice.clone(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: builder.clone(),
+                },
+            ],
+        )
+        .await
+        .expect("join room");
+
+    wait_for_event(&control, &room.id, Duration::from_secs(3), |ev| {
+        matches!(
+            &ev.kind,
+            RoomEventKind::MessagePosted { content, .. } if content == "ready"
+        )
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let http = reqwest::Client::new();
+    let sse1_resp = http
+        .get(format!("{base_url}/v1/rooms/{}/events/stream", room.id))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("connect sse1");
+    assert_eq!(sse1_resp.status(), StatusCode::OK);
+    let mut sse1_stream = sse1_resp.bytes_stream();
+    let mut sse1_buf = String::new();
+
+    mock.enqueue(
+        "act-model",
+        vec![
+            MockStep::tool(
+                "filesystem__read",
+                json!({ "path": "workspace://repo/hello.txt" }),
+            )
+            .with_delay(Duration::from_millis(250)),
+            MockStep::tool("room__post_message", json!({ "content": "read complete" })),
+        ],
+    );
+
+    control
+        .append_room_events(
+            &alice,
+            &room.id,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-read".into(),
+                content: "Read hello.txt".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("post user prompt");
+
+    let mut thinking_started_at: Option<i64> = None;
+    let mut saw_running_tools = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while thinking_started_at.is_none() {
+            let chunk = sse1_stream
+                .next()
+                .await
+                .expect("sse1 stream ended before Thinking")
+                .expect("sse1 chunk");
+            for frame in drain_sse_frames(&mut sse1_buf, &chunk) {
+                if let RoomStreamFrame::Activity { activity } = frame
+                    && activity.actor_id == builder
+                {
+                    if activity.phase == AgentActivityPhase::Thinking
+                        && thinking_started_at.is_none()
+                    {
+                        thinking_started_at = Some(activity.started_at_unix_ms);
+                    } else if activity.phase == AgentActivityPhase::RunningTools
+                        && activity.detail.as_deref() == Some("filesystem__read")
+                    {
+                        saw_running_tools = true;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Thinking on sse1");
+    let started_at = thinking_started_at.expect("thinking started_at");
+
+    let sse2_resp = http
+        .get(format!("{base_url}/v1/rooms/{}/events/stream", room.id))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("connect sse2");
+    assert_eq!(sse2_resp.status(), StatusCode::OK);
+    let mut sse2_stream = sse2_resp.bytes_stream();
+    let mut sse2_buf = String::new();
+
+    let snapshot_activity: AgentActivity = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let chunk = sse2_stream
+                .next()
+                .await
+                .expect("sse2 stream ended before snapshot")
+                .expect("sse2 chunk");
+            for frame in drain_sse_frames(&mut sse2_buf, &chunk) {
+                if let RoomStreamFrame::Activity { activity } = frame
+                    && activity.actor_id == builder
+                {
+                    return activity;
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for initial activity snapshot on sse2");
+    assert_eq!(snapshot_activity.phase, AgentActivityPhase::Thinking);
+    assert_eq!(snapshot_activity.started_at_unix_ms, started_at);
+
+    let mut saw_idle = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !saw_idle {
+            let chunk = sse1_stream
+                .next()
+                .await
+                .expect("sse1 stream ended before Idle")
+                .expect("sse1 chunk");
+            for frame in drain_sse_frames(&mut sse1_buf, &chunk) {
+                if let RoomStreamFrame::Activity { activity } = frame
+                    && activity.actor_id == builder
+                {
+                    match activity.phase {
+                        AgentActivityPhase::RunningTools
+                            if activity.detail.as_deref() == Some("filesystem__read") =>
+                        {
+                            assert_eq!(activity.started_at_unix_ms, started_at);
+                            saw_running_tools = true;
+                        }
+                        AgentActivityPhase::Idle => {
+                            assert!(activity.detail.is_none());
+                            saw_idle = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Idle on sse1");
+
+    assert!(
+        saw_running_tools,
+        "expected RunningTools activity for filesystem__read"
+    );
+
+    let persisted = control
+        .list_room_events(&admin, &room.id, 0, 50)
+        .expect("persisted events");
+    assert_eq!(persisted.len(), 8);
+    assert!(persisted.iter().any(|ev| {
+        matches!(
+            &ev.kind,
+            RoomEventKind::MessagePosted { content, .. } if content == "read complete"
+        )
+    }));
 
     server_task.abort();
 }

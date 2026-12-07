@@ -131,6 +131,12 @@ fn apply_ui_event(
         UiEvent::RoomLiveEvent { key, event } => {
             state.apply_room_event(&key, event, false);
         }
+        UiEvent::RoomAgentActivity { key, activity } => {
+            state.apply_agent_activity(&key, activity);
+        }
+        UiEvent::RoomActivityCleared { key } => {
+            state.clear_room_activities(&key);
+        }
         UiEvent::RoomNotice { key, text } => {
             if let Some(rs) = state
                 .servers

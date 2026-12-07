@@ -36,10 +36,10 @@ pub use memory::{
     UpsertMemoryCuratedRequest,
 };
 pub use room::{
-    AppendRoomEventsRequest, AppendRoomEventsResponse, CompactRoomRequest, CompactRoomResponse,
-    CompactionTrigger, CreateRoomRequest, ExecutionMode, ExecutionStatus, ListRoomEventsResponse,
-    ListRoomsResponse, Room, RoomEvent, RoomEventKind, RoomMessageSearchHit, RoomStreamFrame,
-    SearchRoomEventsResponse,
+    AgentActivity, AgentActivityPhase, AppendRoomEventsRequest, AppendRoomEventsResponse,
+    CompactRoomRequest, CompactRoomResponse, CompactionTrigger, CreateRoomRequest, ExecutionMode,
+    ExecutionStatus, ListRoomEventsResponse, ListRoomsResponse, Room, RoomEvent, RoomEventKind,
+    RoomMessageSearchHit, RoomStreamFrame, SearchRoomEventsResponse,
 };
 pub use schedule::{
     CreateScheduleRequest, ListScheduleRunsResponse, ListSchedulesResponse, Schedule, ScheduleRun,
