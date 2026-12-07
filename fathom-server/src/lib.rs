@@ -51,10 +51,18 @@ pub struct StartedServer {
 
 impl StartedServer {
     pub async fn run(self) -> Result<()> {
+        self.run_with_shutdown(std::future::pending()).await
+    }
+
+    pub async fn run_with_shutdown<F>(self, shutdown: F) -> Result<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         let _runtime = self.runtime;
         let _scheduler = self.scheduler;
         let router = build_router(self.control);
         axum::serve(self.listener, router)
+            .with_graceful_shutdown(shutdown)
             .await
             .context("http server error")?;
         Ok(())

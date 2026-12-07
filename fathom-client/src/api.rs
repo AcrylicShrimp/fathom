@@ -2,11 +2,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use fathom_protocol::{
-    ApiErrorResponse, AppendRoomEventsRequest, AppendRoomEventsResponse, CompactRoomRequest,
-    CompactRoomResponse, CreateRoomRequest, HealthResponse, ListRoomEventsResponse,
-    ListRoomsResponse, Room, RoomEvent, RoomEventKind, RoomId, RoomStreamFrame,
+    ApiErrorResponse, AppendRoomEventsRequest, AppendRoomEventsResponse, CancelExecutionResponse,
+    CommitConfigGenerationRequest, CommitConfigGenerationResponse, CompactRoomRequest,
+    CompactRoomResponse, CreateRoomRequest, Execution, ExecutionId, ExecutionPayloadSlice,
+    ExportConfigResponse, HealthResponse, ListActorsResponse, ListExecutionsResponse,
+    ListRoomEventsResponse, ListRoomsResponse, MeResponse, Room, RoomEvent, RoomEventKind, RoomId,
+    RoomStreamFrame, SearchRoomEventsResponse,
 };
 use futures_util::StreamExt;
+use serde_json::json;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
@@ -16,6 +20,7 @@ pub struct FathomClient {
     token: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamUpdate {
     Frame(RoomStreamFrame),
     Notice(String),
@@ -30,10 +35,58 @@ impl FathomClient {
         }
     }
 
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     pub async fn health(&self) -> Result<HealthResponse> {
         let resp = self
             .http
             .get(format!("{}/health", self.base_url))
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn me(&self) -> Result<MeResponse> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/me", self.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn list_actors(&self) -> Result<ListActorsResponse> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/actors", self.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn export_config(&self) -> Result<ExportConfigResponse> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/config/export", self.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn commit_config_generation(
+        &self,
+        req: &CommitConfigGenerationRequest,
+    ) -> Result<CommitConfigGenerationResponse> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/config/generations", self.base_url))
+            .bearer_auth(&self.token)
+            .json(req)
             .send()
             .await?;
         parse_json_response(resp).await
@@ -96,6 +149,25 @@ impl FathomClient {
         Ok(parsed.events)
     }
 
+    pub async fn search_room_events(
+        &self,
+        room_id: &RoomId,
+        query: &str,
+        limit: usize,
+    ) -> Result<SearchRoomEventsResponse> {
+        let encoded_q = encode_query_component(query);
+        let resp = self
+            .http
+            .get(format!(
+                "{}/v1/rooms/{}/events/search?q={encoded_q}&limit={limit}",
+                self.base_url, room_id
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
     pub async fn append_room_events(
         &self,
         room_id: &RoomId,
@@ -122,6 +194,82 @@ impl FathomClient {
             .post(format!("{}/v1/rooms/{}/compact", self.base_url, room_id))
             .bearer_auth(&self.token)
             .json(&req)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn list_executions(&self, room_id: Option<&RoomId>) -> Result<Vec<Execution>> {
+        let url = match room_id {
+            Some(id) => format!(
+                "{}/v1/executions?room_id={}",
+                self.base_url,
+                encode_query_component(id.as_str())
+            ),
+            None => format!("{}/v1/executions", self.base_url),
+        };
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let parsed: ListExecutionsResponse = parse_json_response(resp).await?;
+        Ok(parsed.executions)
+    }
+
+    pub async fn get_execution(&self, execution_id: &ExecutionId) -> Result<Execution> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/executions/{execution_id}", self.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn read_execution_input(
+        &self,
+        execution_id: &ExecutionId,
+        offset: usize,
+        limit: usize,
+    ) -> Result<ExecutionPayloadSlice> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/v1/executions/{execution_id}/input?offset={offset}&limit={limit}",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn read_execution_result(
+        &self,
+        execution_id: &ExecutionId,
+        offset: usize,
+        limit: usize,
+    ) -> Result<ExecutionPayloadSlice> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/v1/executions/{execution_id}/result?offset={offset}&limit={limit}",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn cancel_execution(
+        &self,
+        execution_id: &ExecutionId,
+    ) -> Result<CancelExecutionResponse> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/v1/executions/{execution_id}/cancel",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
             .send()
             .await?;
         parse_json_response(resp).await
@@ -185,6 +333,72 @@ pub async fn wait_for_server(server_url: &str, timeout: Duration) -> Result<Heal
     }
 }
 
+pub async fn probe_openresponses_model(
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> Result<()> {
+    let endpoint = resolve_responses_url(base_url);
+    if endpoint.is_empty() {
+        return Err(anyhow!("base URL must not be empty"));
+    }
+    if model.trim().is_empty() {
+        return Err(anyhow!("model name must not be empty"));
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .build()?;
+    let mut req = client.post(&endpoint).json(&json!({
+        "model": model.trim(),
+        "input": "ping",
+        "max_output_tokens": 16,
+        "stream": false,
+    }));
+    if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|err| anyhow!("request to `{endpoint}` failed: {err}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let preview: String = text.chars().take(240).collect();
+        return Err(anyhow!("model check failed ({status}): {preview}"));
+    }
+    Ok(())
+}
+
+pub fn resolve_responses_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.ends_with("/responses") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/responses")
+    } else {
+        format!("{trimmed}/v1/responses")
+    }
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 async fn parse_json_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
     let status = resp.status();
     let bytes = resp.bytes().await?;
@@ -237,7 +451,7 @@ impl SseFrameParser {
 
 #[cfg(test)]
 mod tests {
-    use super::SseFrameParser;
+    use super::{SseFrameParser, resolve_responses_url};
     use fathom_protocol::{ActorId, EventId, RoomEvent, RoomEventKind, RoomId, RoomStreamFrame};
 
     #[test]
@@ -264,5 +478,21 @@ mod tests {
         assert!(parser.push_chunk(&full[..split]).is_empty());
         let parsed = parser.push_chunk(&full[split..]);
         assert_eq!(parsed, vec![frame]);
+    }
+
+    #[test]
+    fn resolves_openresponses_urls() {
+        assert_eq!(
+            resolve_responses_url("http://127.0.0.1:8000"),
+            "http://127.0.0.1:8000/v1/responses"
+        );
+        assert_eq!(
+            resolve_responses_url("https://api.openai.com/v1/"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            resolve_responses_url("http://host/v1/responses"),
+            "http://host/v1/responses"
+        );
     }
 }

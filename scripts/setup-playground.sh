@@ -157,7 +157,7 @@ fi
 
 echo "Starting Fathom server on ${ADDR}..."
 RUST_LOG="${RUST_LOG:-fathom_server=info}" \
-    nohup "${BIN_PATH}" --addr "${ADDR}" --db-path "${DB_PATH}" server \
+    nohup "${BIN_PATH}" server serve --addr "${ADDR}" --db-path "${DB_PATH}" \
     >"${LOG_FILE}" 2>&1 &
 SERVER_PID=$!
 echo "${SERVER_PID}" > "${PID_FILE}"
@@ -198,6 +198,9 @@ PLAYGROUND_BASE_URL="${BASE_URL}" \
 PLAYGROUND_TOKEN="${TOKEN}" \
 PLAYGROUND_DIR="${PLAYGROUND_DIR}" \
 PLAYGROUND_ROOM_ID="${ROOM_ID}" \
+MODEL_BASE_URL="${MODEL_BASE_URL:-http://ashrimp-mbp:8000/v1/responses}" \
+MODEL_NAME="${MODEL_NAME:-Inkling-2-Mini-Unbound-oQ4e}" \
+MODEL_API_KEY_ENV="${MODEL_API_KEY_ENV:-OMLX_API_KEY}" \
 python3 - <<'PY'
 import json
 import os
@@ -228,8 +231,42 @@ def api(method, path, body=None):
         detail = err.read().decode("utf-8", errors="replace")
         raise SystemExit(f"HTTP {err.code} on {method} {path}: {detail}")
 
-actors = api("GET", "/v1/actors")
-gen_id = actors["gen_id"]
+exported = api("GET", "/v1/config/export")
+gen_id = exported["generation"]["gen_id"]
+cfg_payload = exported["generation"]["payload"]
+model_base_url = os.environ["MODEL_BASE_URL"]
+model_name = os.environ["MODEL_NAME"]
+model_api_key_env = os.environ.get("MODEL_API_KEY_ENV", "").strip() or None
+cfg_payload["global"]["default_model_profile_id"] = "default"
+cfg_payload["global"]["router_model_profile_id"] = "router"
+cfg_payload["global"]["model_profiles"] = {
+    "default": {
+        "id": "default",
+        "base_url": model_base_url,
+        "model": model_name,
+        "api_key_env": model_api_key_env,
+        "temperature": 0.2,
+        "max_tokens": None,
+        "context_window": 32768,
+        "reasoning_effort": "high",
+    },
+    "router": {
+        "id": "router",
+        "base_url": model_base_url,
+        "model": model_name,
+        "api_key_env": model_api_key_env,
+        "temperature": 0.0,
+        "max_tokens": 512,
+        "context_window": 32768,
+        "reasoning_effort": "low",
+    },
+}
+committed = api("POST", "/v1/config/generations", {
+    "parent_gen_id": gen_id,
+    "reason": "configure playground model profiles",
+    "payload": cfg_payload,
+})
+gen_id = committed["generation"]["gen_id"]
 
 managed_agents = [
     {
@@ -369,9 +406,9 @@ Workspaces :
 Env file   : ${ENV_FILE}
 Server log : ${LOG_FILE}
 
-1) Launch TUI client (supports \`/compact [focus]\` in the room input box):
+1) Launch TUI client (supports \`/compact [focus]\`, \`/search <q>\`, Ctrl+B sidebar, Ctrl+I inspector):
    source "${ENV_FILE}"
-   "${BIN_PATH}" --server "\${FATHOM_SERVER}" --token "\${FATHOM_TOKEN}" --actor admin --room "\${FATHOM_ROOM}" client
+   "${BIN_PATH}" --server "\${FATHOM_SERVER}" --token "\${FATHOM_TOKEN}" --room "\${FATHOM_ROOM}"
 
 2) Post a targeted test prompt via HTTP (example -> @builder & @scribe):
    curl -fsS -X POST "\${FATHOM_SERVER}/v1/rooms/\${FATHOM_ROOM}/events" \\

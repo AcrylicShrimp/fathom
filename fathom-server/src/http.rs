@@ -50,6 +50,7 @@ impl FromRequestParts<ControlPlane> for AuthenticatedActor {
 pub fn build_router(control: ControlPlane) -> Router {
     Router::new()
         .route("/health", get(health::health))
+        .route("/v1/me", get(actors::whoami))
         .route(
             "/v1/actors",
             get(actors::list_actors).post(actors::create_actor),

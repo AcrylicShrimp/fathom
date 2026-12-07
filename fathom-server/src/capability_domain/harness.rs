@@ -1796,7 +1796,7 @@ mod tests {
                     disabled: false,
                     managed_agent: Some(UpsertManagedAgentInput {
                         soul: "Original soul".to_string(),
-                        model_profile_id: Some("router-omlx".to_string()),
+                        model_profile_id: Some("router".to_string()),
                         capability_domains: BTreeSet::from([
                             "filesystem".to_string(),
                             "harness".to_string(),

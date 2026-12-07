@@ -10,8 +10,8 @@ use crate::error::AppError;
 use crate::util::now_unix_ms;
 
 pub const DEFAULT_ADMIN_ACTOR_ID: &str = "admin";
-pub const DEFAULT_MODEL_PROFILE_ID: &str = "default-omlx";
-pub const DEFAULT_ROUTER_MODEL_PROFILE_ID: &str = "router-omlx";
+pub const DEFAULT_MODEL_PROFILE_ID: &str = "default";
+pub const DEFAULT_ROUTER_MODEL_PROFILE_ID: &str = "router";
 pub const DEFAULT_MAX_BOOT_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Clone)]
@@ -35,9 +35,9 @@ pub fn default_genesis_payload(listen_addr: &str) -> ConfigPayload {
         DEFAULT_MODEL_PROFILE_ID.to_string(),
         ModelProfile {
             id: DEFAULT_MODEL_PROFILE_ID.to_string(),
-            base_url: "http://ashrimp-mbp:8000/v1/responses".to_string(),
-            model: "Inkling-2-Mini-Unbound-oQ4e".to_string(),
-            api_key_env: Some("OMLX_API_KEY".to_string()),
+            base_url: "http://127.0.0.1:8000/v1/responses".to_string(),
+            model: "default-model".to_string(),
+            api_key_env: None,
             temperature: Some(0.2),
             max_tokens: None,
             context_window: Some(32_768),
@@ -48,9 +48,9 @@ pub fn default_genesis_payload(listen_addr: &str) -> ConfigPayload {
         DEFAULT_ROUTER_MODEL_PROFILE_ID.to_string(),
         ModelProfile {
             id: DEFAULT_ROUTER_MODEL_PROFILE_ID.to_string(),
-            base_url: "http://ashrimp-mbp:8000/v1/responses".to_string(),
-            model: "Inkling-2-Mini-Unbound-oQ4e".to_string(),
-            api_key_env: Some("OMLX_API_KEY".to_string()),
+            base_url: "http://127.0.0.1:8000/v1/responses".to_string(),
+            model: "default-model".to_string(),
+            api_key_env: None,
             temperature: Some(0.0),
             max_tokens: Some(512),
             context_window: Some(32_768),

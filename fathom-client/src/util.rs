@@ -1,6 +1,15 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Local, TimeZone, Utc};
 use fathom_protocol::{MessageId, RoomEvent, RoomEventKind};
+
+pub(crate) fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
+}
 
 pub(crate) fn new_message_id() -> MessageId {
     let nanos = SystemTime::now()
@@ -10,7 +19,25 @@ pub(crate) fn new_message_id() -> MessageId {
     MessageId::new(format!("msg_{nanos}"))
 }
 
+pub(crate) fn format_hhmm(unix_ms: i64) -> String {
+    match Local.timestamp_millis_opt(unix_ms).single() {
+        Some(dt) => dt.format("%H:%M").to_string(),
+        None => Utc
+            .timestamp_millis_opt(unix_ms)
+            .single()
+            .map_or_else(|| "--:--".to_string(), |dt| dt.format("%H:%M").to_string()),
+    }
+}
+
+pub(crate) fn format_hhmmss(unix_ms: i64) -> String {
+    match DateTime::from_timestamp_millis(unix_ms) {
+        Some(utc) => utc.with_timezone(&Local).format("%H:%M:%S").to_string(),
+        None => "--:--:--".to_string(),
+    }
+}
+
 pub(crate) fn format_event_line(event: &RoomEvent) -> String {
+    let ts = format_hhmmss(event.created_at_unix_ms);
     let summary = match &event.kind {
         RoomEventKind::ParticipantAdded { target_actor_id } => {
             format!("participant_added target={target_actor_id}")
@@ -95,5 +122,9 @@ pub(crate) fn format_event_line(event: &RoomEvent) -> String {
         }
     };
 
-    format!("#{} [{}] {}", event.seq, event.actor_id, summary)
+    format!(
+        "#{seq} {ts} [{actor}] {summary}",
+        seq = event.seq,
+        actor = event.actor_id
+    )
 }

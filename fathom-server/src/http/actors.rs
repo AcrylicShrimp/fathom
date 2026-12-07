@@ -3,8 +3,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use fathom_protocol::{
     ActorId, ActorRecord, CreateActorRequest, DeleteManagedAgentRequest, IssueTokenRequest,
-    IssueTokenResponse, ListActorsResponse, ListTokensResponse, TokenId, UpdateActorRequest,
-    UpsertManagedAgentRequest,
+    IssueTokenResponse, ListActorsResponse, ListTokensResponse, MeResponse, TokenId,
+    UpdateActorRequest, UpsertManagedAgentRequest,
 };
 use serde::Deserialize;
 
@@ -15,6 +15,14 @@ use crate::http::AuthenticatedActor;
 #[derive(Deserialize)]
 pub struct ListTokensQuery {
     pub actor_id: Option<ActorId>,
+}
+
+pub async fn whoami(
+    State(control): State<ControlPlane>,
+    AuthenticatedActor(caller): AuthenticatedActor,
+) -> Result<Json<MeResponse>, AppError> {
+    let response = control.whoami(&caller)?;
+    Ok(Json(response))
 }
 
 pub async fn list_actors(

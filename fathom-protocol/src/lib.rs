@@ -12,7 +12,7 @@ mod workspace;
 pub use actor::{
     Actor, ActorRecord, ActorTokenMetadata, CreateActorRequest, DeleteManagedAgentRequest,
     IssueTokenRequest, IssueTokenResponse, ListActorsResponse, ListTokensResponse, ManagedAgent,
-    UpdateActorRequest, UpsertManagedAgentInput, UpsertManagedAgentRequest,
+    MeResponse, UpdateActorRequest, UpsertManagedAgentInput, UpsertManagedAgentRequest,
 };
 pub use config::{
     ApplyConfigRequest, BootConfig, CommitConfigGenerationRequest, CommitConfigGenerationResponse,

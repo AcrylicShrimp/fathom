@@ -776,15 +776,19 @@ name = "fathom-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "crossterm",
  "fathom-protocol",
+ "fathom-server",
  "futures-util",
  "ratatui",
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
+ "unicode-width",
 ]
 
 [[package]]

@@ -115,3 +115,10 @@ pub struct ListActorsResponse {
 pub struct ListTokensResponse {
     pub tokens: Vec<ActorTokenMetadata>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeResponse {
+    pub actor: Actor,
+    pub managed_agent: Option<ManagedAgent>,
+    pub active_gen_id: u64,
+}

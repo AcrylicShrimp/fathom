@@ -12,11 +12,11 @@ use fathom_protocol::{
     CreateRoomRequest, CreateScheduleRequest, CreateWorkspaceRequest, DeleteManagedAgentRequest,
     Execution, ExecutionId, ExecutionMode, ExecutionPayloadSlice, ExecutionStatus,
     IssueTokenRequest, IssueTokenResponse, ListActorsResponse, ListConfigGenerationsResponse,
-    MemoryArchiveHit, MemoryCuratedEntry, MemoryId, MemoryInboxItem, MemoryStore, Project,
-    ProjectId, RollbackConfigRequest, Room, RoomEvent, RoomEventKind, RoomId, RoomMessageSearchHit,
-    SYSTEM_FRICTION_MEMORY_ID, Schedule, ScheduleId, ScheduleRun, ScheduleRunOutcome, TokenId,
-    UpdateActorRequest, UpdateScheduleRequest, UpsertManagedAgentRequest,
-    UpsertMemoryCuratedRequest, Workspace, WorkspaceId,
+    MeResponse, MemoryArchiveHit, MemoryCuratedEntry, MemoryId, MemoryInboxItem, MemoryStore,
+    Project, ProjectId, RollbackConfigRequest, Room, RoomEvent, RoomEventKind, RoomId,
+    RoomMessageSearchHit, SYSTEM_FRICTION_MEMORY_ID, Schedule, ScheduleId, ScheduleRun,
+    ScheduleRunOutcome, TokenId, UpdateActorRequest, UpdateScheduleRequest,
+    UpsertManagedAgentRequest, UpsertMemoryCuratedRequest, Workspace, WorkspaceId,
 };
 use serde_json::json;
 use tokio::sync::{Notify, RwLock, broadcast, mpsc, oneshot};
@@ -180,6 +180,22 @@ impl ControlPlane {
         let snapshot = self.snapshot();
         PolicyEvaluator::authorize(&snapshot, actor_id, action, resource)?;
         Ok(snapshot)
+    }
+
+    pub fn whoami(&self, caller: &ActorId) -> Result<MeResponse, AppError> {
+        let snapshot = self.snapshot();
+        let actor = snapshot
+            .payload
+            .actors
+            .get(caller)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound(format!("actor `{caller}` does not exist")))?;
+        let managed_agent = snapshot.payload.managed_agents.get(caller).cloned();
+        Ok(MeResponse {
+            actor,
+            managed_agent,
+            active_gen_id: snapshot.gen_id,
+        })
     }
 
     pub fn list_actors(&self, caller: &ActorId) -> Result<ListActorsResponse, AppError> {

@@ -6,11 +6,11 @@ use fathom_protocol::{
     ArchiveMemoryInboxRequest, CommitConfigGenerationRequest, CommitConfigGenerationResponse,
     ConfigGenerationStatus, CreateActorRequest, CreateMemoryStoreRequest, CreateRoomRequest,
     CreateScheduleRequest, CreateWorkspaceRequest, HealthResponse, IssueTokenRequest,
-    IssueTokenResponse, ListConfigGenerationsResponse, ListMemoryStoresResponse, MemoryId,
-    MemoryReaders, PolicyEffect, PolicyRule, Room, RoomEventKind, RoomId, RoomStreamFrame,
-    RoomVisibilityRule, SYSTEM_FRICTION_MEMORY_ID, SYSTEM_ROOM_ID, ScheduleSpecKind,
-    SearchMemoryResponse, UpdateActorRequest, UpdateScheduleRequest, UpsertManagedAgentInput,
-    UpsertManagedAgentRequest, UpsertMemoryCuratedRequest, WorkspaceId,
+    IssueTokenResponse, ListConfigGenerationsResponse, ListMemoryStoresResponse, MeResponse,
+    MemoryId, MemoryReaders, PolicyEffect, PolicyRule, Room, RoomEventKind, RoomId,
+    RoomStreamFrame, RoomVisibilityRule, SYSTEM_FRICTION_MEMORY_ID, SYSTEM_ROOM_ID,
+    ScheduleSpecKind, SearchMemoryResponse, UpdateActorRequest, UpdateScheduleRequest,
+    UpsertManagedAgentInput, UpsertManagedAgentRequest, UpsertMemoryCuratedRequest, WorkspaceId,
 };
 use futures_util::StreamExt;
 use tempfile::tempdir;
@@ -658,6 +658,25 @@ async fn end_to_end_http_auth_policy_schedules_and_sse_streaming() {
         .expect("unauth");
     assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
 
+    let unauth_me = client
+        .get(format!("{base_url}/v1/me"))
+        .send()
+        .await
+        .expect("unauth me");
+    assert_eq!(unauth_me.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let admin_me: MeResponse = client
+        .get(format!("{base_url}/v1/me"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("admin me")
+        .json()
+        .await
+        .expect("admin me json");
+    assert_eq!(admin_me.actor.id, ActorId::new("admin"));
+    assert_eq!(admin_me.active_gen_id, 1);
+
     let guest_actor = CreateActorRequest {
         parent_gen_id: 1,
         reason: "add guest".to_string(),
@@ -690,6 +709,17 @@ async fn end_to_end_http_auth_policy_schedules_and_sse_streaming() {
         .json()
         .await
         .expect("token json");
+
+    let guest_me: MeResponse = client
+        .get(format!("{base_url}/v1/me"))
+        .bearer_auth(&guest_token_resp.token)
+        .send()
+        .await
+        .expect("guest me")
+        .json()
+        .await
+        .expect("guest me json");
+    assert_eq!(guest_me.actor.id, ActorId::new("guest"));
 
     let gens: ListConfigGenerationsResponse = client
         .get(format!("{base_url}/v1/config/generations"))

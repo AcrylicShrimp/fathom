@@ -1851,7 +1851,7 @@ mod tests {
         assert_eq!(nested_count_2, 1);
 
         // Compaction clears loaded_nested_agents_md so subsequent reads re-inject nested AGENTS.md cleanly.
-        let profile = control.snapshot().payload.global.model_profiles["default-omlx"].clone();
+        let profile = control.snapshot().payload.global.model_profiles["default"].clone();
         let plan = epoch
             .prepare_compaction_plan(&profile, CompactionTrigger::Manual)
             .expect("compaction plan");
