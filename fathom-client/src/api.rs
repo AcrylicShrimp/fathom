@@ -150,6 +150,7 @@ impl FathomClient {
             .json(&CreateRoomRequest {
                 id,
                 title: title.to_string(),
+                max_concurrent_turns: None,
             })
             .send()
             .await?;

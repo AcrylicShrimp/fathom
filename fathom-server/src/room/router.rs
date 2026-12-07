@@ -69,6 +69,7 @@ pub(super) async fn route_message_wake(
                 "Output ONLY compact JSON with shape `{\"wake\":[\"actor_id\",...]}` (use `{\"wake\":[]}` if nobody needs to act).\n",
                 "Rules:\n",
                 "- Include ONLY IDs from Candidate Agents; never invent IDs and never include the sender.\n",
+                "- Order the `wake` array from HIGHEST to LOWEST speaking/action priority: put the most directly addressed or most relevant respondent first.\n",
                 "- If specific peer(s) are addressed by `@actor_id`, name, or replying to their proposal/question, wake ONLY those relevant agent(s).\n",
                 "- Omit agents whose role is clearly unrelated, or when the latest message is simple social acknowledgment, thanks, or closing chatter needing no action.\n",
                 "- When genuinely ambiguous or the scope broadly involves multiple roles, conservatively INCLUDE plausible candidates so work is not dropped."
@@ -208,18 +209,20 @@ pub(crate) fn parse_router_wake_list(
     let decision: RouterDecision = serde_json::from_str(&trimmed[start..=end])
         .map_err(|err| format!("JSON decode error: {err}"))?;
 
-    let requested: BTreeSet<String> = decision
-        .wake
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let valid_candidates: BTreeSet<&str> = candidates.iter().map(ActorId::as_str).collect();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut ordered = Vec::new();
+    for raw_id in decision.wake {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() || !valid_candidates.contains(trimmed) {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            ordered.push(ActorId::new(trimmed));
+        }
+    }
 
-    Ok(candidates
-        .iter()
-        .filter(|id| requested.contains(id.as_str()))
-        .cloned()
-        .collect())
+    Ok(ordered)
 }
 
 fn strip_code_fence(raw: &str) -> &str {
@@ -252,10 +255,10 @@ mod tests {
         let raw =
             "```json\n{\"wake\": [\"reviewer\", \"unknown\", \"architect\", \"reviewer\"]}\n```";
         let woken = parse_router_wake_list(raw, &candidates).expect("parse fenced json");
-        // Preserves candidate joined order and deduplicates/filters cleanly.
+        // Preserves router priority order while filtering unknown IDs and deduplicating.
         assert_eq!(
             woken,
-            vec![ActorId::new("architect"), ActorId::new("reviewer")]
+            vec![ActorId::new("reviewer"), ActorId::new("architect")]
         );
 
         let empty = parse_router_wake_list(r#"{"wake":[]}"#, &candidates).expect("parse empty");

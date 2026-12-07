@@ -53,7 +53,14 @@ pub(crate) fn format_event_line(event: &RoomEvent) -> String {
             workspace_id,
             alias,
         } => format!("workspace_detached alias={alias} workspace_id={workspace_id}"),
-        RoomEventKind::RoomMetadataUpdated { title } => format!("room_updated title={title:?}"),
+        RoomEventKind::RoomMetadataUpdated {
+            title,
+            max_concurrent_turns,
+        } => {
+            let turns_label =
+                max_concurrent_turns.map_or_else(|| "unlimited".to_string(), |n| n.to_string());
+            format!("room_updated title={title:?} max_concurrent_turns={turns_label}")
+        }
         RoomEventKind::MessagePosted {
             message_id,
             content,

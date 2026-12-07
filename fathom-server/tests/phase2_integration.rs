@@ -137,6 +137,8 @@ struct MockResponsesServer {
 struct MockResponsesInner {
     queues: Mutex<BTreeMap<String, Vec<MockStep>>>,
     captured: Mutex<BTreeMap<String, Vec<Value>>>,
+    in_flight: Mutex<Vec<String>>,
+    concurrency_snapshots: Mutex<Vec<Vec<String>>>,
 }
 
 impl MockResponsesServer {
@@ -145,6 +147,8 @@ impl MockResponsesServer {
             inner: Arc::new(MockResponsesInner {
                 queues: Mutex::new(BTreeMap::new()),
                 captured: Mutex::new(BTreeMap::new()),
+                in_flight: Mutex::new(Vec::new()),
+                concurrency_snapshots: Mutex::new(Vec::new()),
             }),
             notify: Arc::new(Notify::new()),
         };
@@ -198,6 +202,44 @@ impl MockResponsesServer {
             .await;
         }
     }
+
+    fn peak_concurrent_among(&self, models: &[&str]) -> usize {
+        self.inner
+            .concurrency_snapshots
+            .lock()
+            .expect("snapshots lock")
+            .iter()
+            .map(|active| {
+                active
+                    .iter()
+                    .filter(|m| models.contains(&m.as_str()))
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn clear_concurrency_snapshots(&self) {
+        self.inner
+            .concurrency_snapshots
+            .lock()
+            .expect("snapshots lock")
+            .clear();
+    }
+}
+
+struct InFlightModelGuard {
+    inner: Arc<MockResponsesInner>,
+    model: String,
+}
+
+impl Drop for InFlightModelGuard {
+    fn drop(&mut self) {
+        let mut guard = self.inner.in_flight.lock().expect("in_flight lock");
+        if let Some(pos) = guard.iter().position(|m| m == &self.model) {
+            guard.remove(pos);
+        }
+    }
 }
 
 async fn handle_mock_responses(
@@ -209,6 +251,22 @@ async fn handle_mock_responses(
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_string();
+
+    let _in_flight_guard = {
+        let mut active = server.inner.in_flight.lock().expect("in_flight lock");
+        active.push(model.clone());
+        let snapshot = active.clone();
+        server
+            .inner
+            .concurrency_snapshots
+            .lock()
+            .expect("snapshots lock")
+            .push(snapshot);
+        InFlightModelGuard {
+            inner: server.inner.clone(),
+            model: model.clone(),
+        }
+    };
 
     {
         let mut guard = server.inner.captured.lock().expect("captured lock");
@@ -515,6 +573,7 @@ async fn scenario_a_atomic_batch_workspace_agents_md_and_nested_discovery() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-a")),
                 title: "Scenario A".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -753,6 +812,7 @@ async fn scenario_b_debounce_room_attention_gate_pass_and_mid_turn_arrival() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-b")),
                 title: "Scenario B".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -1090,6 +1150,7 @@ async fn scenario_c_foreground_budget_background_unblocked_room_system_inspectio
             CreateRoomRequest {
                 id: Some(RoomId::new("room-c")),
                 title: "Scenario C".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -1390,6 +1451,7 @@ async fn kv_cache_prefix_byte_equality_contract_delta_reattach_and_privacy_rebui
             CreateRoomRequest {
                 id: Some(RoomId::new("room-kv")),
                 title: "KV Cache Test".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -1645,6 +1707,7 @@ async fn live_omlx_multi_actor_room_scenario() {
             CreateRoomRequest {
                 id: Some(RoomId::new("live-room")),
                 title: "Live oMLX Room".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -1908,6 +1971,7 @@ async fn compaction_manual_rolling_summary_persists_across_restart_and_skips_pee
             CreateRoomRequest {
                 id: Some(RoomId::new("room-compact-manual")),
                 title: "Compact Manual".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -2213,6 +2277,7 @@ async fn compaction_soft_idle_hard_budget_overflow_and_graceful_degradation() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-triggers")),
                 title: "Triggers".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -2567,6 +2632,7 @@ async fn compaction_agent_self_triggered_room_compact() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-self-compact")),
                 title: "Self Compact".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -2812,6 +2878,7 @@ async fn inline_12kb_cap_and_paging_never_retruncates_and_shell_keeps_tail() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-12kb")),
                 title: "12KB Paging".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -2963,6 +3030,7 @@ async fn strict_tool_only_turn_contract_blocks_plain_text_leak_and_retries() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-strict")),
                 title: "Strict Tool-Only".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -3172,6 +3240,7 @@ async fn stateless_domain_allows_concurrent_shell_alongside_background_shell() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-conc")),
                 title: "Concurrent Shell".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -3419,6 +3488,7 @@ async fn nested_agents_md_survives_large_file_truncation_and_reloads_after_compa
             CreateRoomRequest {
                 id: Some(RoomId::new("room-nested-trunc")),
                 title: "Nested Survival".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -3629,6 +3699,7 @@ async fn room_attention_gate_skips_single_agent_handles_empty_wake_and_falls_bac
             CreateRoomRequest {
                 id: Some(RoomId::new("room-gate")),
                 title: "Attention Gate".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -3839,6 +3910,7 @@ async fn cross_room_post_message_routes_to_joined_room_without_leaking_and_rejec
             CreateRoomRequest {
                 id: Some(RoomId::new("room-a")),
                 title: "Origin Room".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room-a");
@@ -3848,6 +3920,7 @@ async fn cross_room_post_message_routes_to_joined_room_without_leaking_and_rejec
             CreateRoomRequest {
                 id: Some(RoomId::new("room-b")),
                 title: "Target DM".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room-b");
@@ -3857,6 +3930,7 @@ async fn cross_room_post_message_routes_to_joined_room_without_leaking_and_rejec
             CreateRoomRequest {
                 id: Some(RoomId::new("room-c")),
                 title: "Restricted Room".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room-c");
@@ -4116,6 +4190,7 @@ async fn room_sse_streams_live_agent_activity_and_initial_snapshot_without_persi
             CreateRoomRequest {
                 id: Some(RoomId::new("room-activity")),
                 title: "Live Activity".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -4309,6 +4384,8 @@ impl MockGeminiServer {
             inner: Arc::new(MockResponsesInner {
                 queues: Mutex::new(BTreeMap::new()),
                 captured: Mutex::new(BTreeMap::new()),
+                in_flight: Mutex::new(Vec::new()),
+                concurrency_snapshots: Mutex::new(Vec::new()),
             }),
             notify: Arc::new(Notify::new()),
         };
@@ -4618,6 +4695,7 @@ async fn gemini_api_multi_turn_tool_calls_router_and_compaction() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-gemini")),
                 title: "Gemini Offline Test".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -4887,6 +4965,7 @@ async fn live_vertex_gemini_tool_turn_and_router() {
             CreateRoomRequest {
                 id: Some(RoomId::new("live-vertex-gemini")),
                 title: "Live Vertex Gemini Test".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("room");
@@ -4963,6 +5042,331 @@ async fn live_vertex_gemini_tool_turn_and_router() {
     assert!(
         friction.is_empty(),
         "expected no system friction, got {friction:?}"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn scenario_room_max_concurrent_turns_sequential_priority_and_anti_starvation() {
+    let dir = tempdir().expect("tempdir");
+    let (mock_url, mock) = MockResponsesServer::start().await;
+    let call_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let record_step = |agent: &'static str, step: MockStep| {
+        let call_order = call_order.clone();
+        MockStep::dynamic(move |_| {
+            call_order
+                .lock()
+                .expect("call_order lock")
+                .push(agent.to_string());
+            step.clone()
+        })
+    };
+
+    mock.enqueue(
+        "mock-seq-aria",
+        vec![
+            MockStep::pass().with_delay(Duration::from_millis(40)), // initial join
+            record_step(
+                "aria",
+                MockStep::tool(
+                    "room__post_message",
+                    json!({ "content": "Chloe passed, I am stepping in" }),
+                )
+                .with_delay(Duration::from_millis(50)),
+            ), // Part 1: runs after chloe passes
+            record_step(
+                "aria",
+                MockStep::tool(
+                    "room__post_message",
+                    json!({ "content": "@chloe your alibi is shaky!" }),
+                )
+                .with_delay(Duration::from_millis(50)),
+            ), // Part 2: speaks first
+            MockStep::pass().with_delay(Duration::from_millis(90)), // Part 3: parallel check
+        ],
+    );
+    mock.enqueue(
+        "mock-seq-chloe",
+        vec![
+            MockStep::pass().with_delay(Duration::from_millis(40)), // initial join
+            record_step(
+                "chloe",
+                MockStep::pass().with_delay(Duration::from_millis(50)),
+            ), // Part 1: passes
+            record_step(
+                "chloe",
+                MockStep::tool(
+                    "room__post_message",
+                    json!({ "content": "@aria no way, you are framing me!" }),
+                )
+                .with_delay(Duration::from_millis(50)),
+            ), // Part 2: counters aria
+            MockStep::pass().with_delay(Duration::from_millis(90)), // Part 3: parallel check
+        ],
+    );
+    mock.enqueue(
+        "mock-seq-rin",
+        vec![
+            MockStep::pass().with_delay(Duration::from_millis(40)), // initial join
+            record_step(
+                "rin",
+                MockStep::tool(
+                    "room__post_message",
+                    json!({ "content": "Wait, stop arguing and check the evidence." }),
+                )
+                .with_delay(Duration::from_millis(50)),
+            ), // Part 2: unspoken Tier 1 agent jumps ahead of Tier 2 aria
+            MockStep::pass().with_delay(Duration::from_millis(90)), // Part 3: parallel check
+        ],
+    );
+
+    let router_step = MockStep::dynamic(|body| {
+        let user_prompt = body["input"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        let last_line = user_prompt.lines().last().unwrap_or_default();
+        if last_line.contains("Check pass fallback") {
+            MockStep::text(r#"{"wake":["chloe","aria"]}"#)
+        } else if last_line.contains("Open round") {
+            MockStep::text(r#"{"wake":["aria","chloe","rin"]}"#)
+        } else if last_line.contains("@chloe your alibi is shaky!") {
+            MockStep::text(r#"{"wake":["chloe"]}"#)
+        } else if last_line.contains("@aria no way, you are framing me!") {
+            MockStep::text(r#"{"wake":["aria"]}"#)
+        } else if last_line.contains("Parallel check") {
+            MockStep::text(r#"{"wake":["aria","chloe","rin"]}"#)
+        } else {
+            MockStep::text(r#"{"wake":[]}"#)
+        }
+    });
+    mock.enqueue("mock-seq-router", vec![router_step; 8]);
+
+    let started = start_server(ServerOptions::new(
+        dir.path().join("fathom.db"),
+        "127.0.0.1:0".parse().expect("addr"),
+    ))
+    .await
+    .expect("start server");
+    let control = started.control.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = started.run().await;
+    });
+
+    configure_mock_models_with_router(
+        &control,
+        &mock_url,
+        &[
+            ("seq-aria", "mock-seq-aria"),
+            ("seq-chloe", "mock-seq-chloe"),
+            ("seq-rin", "mock-seq-rin"),
+        ],
+        "mock-seq-router",
+    )
+    .await;
+
+    let admin = ActorId::new("admin");
+    let alice = ActorId::new("alice");
+    let aria = ActorId::new("aria");
+    let chloe = ActorId::new("chloe");
+    let rin = ActorId::new("rin");
+    control
+        .create_actor(
+            &admin,
+            CreateActorRequest {
+                parent_gen_id: control.snapshot().gen_id,
+                reason: "add alice".to_string(),
+                id: alice.clone(),
+                display_name: "Alice".to_string(),
+                profile: "GM".to_string(),
+                debounce_ms: 0,
+                disabled: false,
+                managed_agent: None,
+            },
+        )
+        .expect("alice");
+    for (id, name, profile_id) in [
+        (&aria, "Aria", "seq-aria"),
+        (&chloe, "Chloe", "seq-chloe"),
+        (&rin, "Rin", "seq-rin"),
+    ] {
+        control
+            .create_actor(
+                &admin,
+                CreateActorRequest {
+                    parent_gen_id: control.snapshot().gen_id,
+                    reason: format!("add {id}"),
+                    id: id.clone(),
+                    display_name: name.to_string(),
+                    profile: "Player".to_string(),
+                    debounce_ms: 0,
+                    disabled: false,
+                    managed_agent: Some(UpsertManagedAgentInput {
+                        soul: "Play Mafia cleanly.".to_string(),
+                        model_profile_id: Some(profile_id.to_string()),
+                        capability_domains: Default::default(),
+                    }),
+                },
+            )
+            .expect("player");
+    }
+
+    let room = control
+        .create_room(
+            &admin,
+            CreateRoomRequest {
+                id: Some(RoomId::new("room-seq")),
+                title: "Mafia Plaza".to_string(),
+                max_concurrent_turns: Some(1),
+            },
+        )
+        .expect("room");
+    assert_eq!(room.max_concurrent_turns, Some(1));
+
+    // Joined order is aria, chloe, rin. Even initial joins respect max_concurrent_turns=1.
+    control
+        .append_room_events(
+            &admin,
+            &room.id,
+            vec![
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: alice.clone(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: aria.clone(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: chloe.clone(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: rin.clone(),
+                },
+            ],
+        )
+        .await
+        .expect("join participants");
+
+    mock.wait_for_captured("mock-seq-aria", 1, Duration::from_secs(3))
+        .await;
+    mock.wait_for_captured("mock-seq-chloe", 1, Duration::from_secs(3))
+        .await;
+    mock.wait_for_captured("mock-seq-rin", 1, Duration::from_secs(3))
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Part 1: Priority order ("chloe" before "aria") + pass fallback (no extra router call on pass).
+    control
+        .append_room_events(
+            &alice,
+            &room.id,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-seq-1".into(),
+                content: "Check pass fallback".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("post part 1");
+
+    wait_for_event(&control, &room.id, Duration::from_secs(3), |ev| {
+        matches!(
+            &ev.kind,
+            RoomEventKind::MessagePosted { content, .. }
+                if content == "Chloe passed, I am stepping in"
+        )
+    })
+    .await;
+    mock.wait_for_captured("mock-seq-router", 2, Duration::from_secs(3))
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(mock.captured_for("mock-seq-router").len(), 2);
+    assert_eq!(
+        *call_order.lock().expect("order"),
+        vec!["chloe".to_string(), "aria".to_string()]
+    );
+
+    // Part 2: Anti-starvation — aria <-> chloe ping-pong defers aria to Tier 2 while rin waits;
+    // rin posts and router returns [] which clears Tier 2 aria cleanly.
+    call_order.lock().expect("order").clear();
+    control
+        .append_room_events(
+            &alice,
+            &room.id,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-seq-2".into(),
+                content: "Open round".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("post part 2");
+
+    wait_for_event(&control, &room.id, Duration::from_secs(5), |ev| {
+        matches!(
+            &ev.kind,
+            RoomEventKind::MessagePosted { content, .. }
+                if content == "Wait, stop arguing and check the evidence."
+        )
+    })
+    .await;
+    mock.wait_for_captured("mock-seq-router", 6, Duration::from_secs(3))
+        .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        *call_order.lock().expect("order"),
+        vec!["aria".to_string(), "chloe".to_string(), "rin".to_string()]
+    );
+    assert_eq!(mock.captured_for("mock-seq-aria").len(), 3);
+    assert_eq!(mock.captured_for("mock-seq-chloe").len(), 3);
+    assert_eq!(mock.captured_for("mock-seq-rin").len(), 2);
+
+    assert_eq!(
+        mock.peak_concurrent_among(&["mock-seq-aria", "mock-seq-chloe", "mock-seq-rin"]),
+        1,
+        "peak concurrency under max_concurrent_turns=1 must be strictly 1"
+    );
+
+    // Part 3: Clearing max_concurrent_turns to None restores parallel execution immediately.
+    mock.clear_concurrency_snapshots();
+    control
+        .append_room_events(
+            &admin,
+            &room.id,
+            vec![RoomEventKind::RoomMetadataUpdated {
+                title: "Mafia Plaza Unlimited".to_string(),
+                max_concurrent_turns: None,
+            }],
+        )
+        .await
+        .expect("clear max_concurrent_turns");
+    let updated_room = control.get_room(&admin, &room.id).expect("get room");
+    assert_eq!(updated_room.title, "Mafia Plaza Unlimited");
+    assert_eq!(updated_room.max_concurrent_turns, None);
+
+    control
+        .append_room_events(
+            &alice,
+            &room.id,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-seq-3".into(),
+                content: "Parallel check".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("post parallel check");
+
+    mock.wait_for_captured("mock-seq-aria", 4, Duration::from_secs(3))
+        .await;
+    mock.wait_for_captured("mock-seq-chloe", 4, Duration::from_secs(3))
+        .await;
+    mock.wait_for_captured("mock-seq-rin", 3, Duration::from_secs(3))
+        .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        mock.peak_concurrent_among(&["mock-seq-aria", "mock-seq-chloe", "mock-seq-rin"]) >= 2,
+        "expected parallel overlap once max_concurrent_turns is cleared to None"
     );
 
     server_task.abort();

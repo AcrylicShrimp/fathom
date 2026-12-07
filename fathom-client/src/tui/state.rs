@@ -558,8 +558,12 @@ impl WorkbenchState {
             RoomEventKind::WorkspaceDetached { alias, .. } => {
                 room_state.room.workspaces.remove(alias);
             }
-            RoomEventKind::RoomMetadataUpdated { title } => {
+            RoomEventKind::RoomMetadataUpdated {
+                title,
+                max_concurrent_turns,
+            } => {
                 room_state.room.title = title.clone();
+                room_state.room.max_concurrent_turns = *max_concurrent_turns;
             }
             RoomEventKind::MessagePosted { content, .. } => {
                 if !is_initial_history && !is_active_room && event.actor_id != self_actor {
@@ -883,6 +887,7 @@ mod tests {
             created_at_unix_ms: 1,
             participants: BTreeSet::new(),
             workspaces: BTreeMap::new(),
+            max_concurrent_turns: None,
             last_seq: 0,
         }
     }

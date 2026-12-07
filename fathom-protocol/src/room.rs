@@ -79,6 +79,8 @@ pub struct Room {
     pub created_at_unix_ms: i64,
     pub participants: BTreeSet<ActorId>,
     pub workspaces: BTreeMap<String, AttachedWorkspace>,
+    #[serde(default)]
+    pub max_concurrent_turns: Option<u32>,
     pub last_seq: u64,
 }
 
@@ -111,6 +113,8 @@ pub enum RoomEventKind {
     },
     RoomMetadataUpdated {
         title: String,
+        #[serde(default)]
+        max_concurrent_turns: Option<u32>,
     },
     MessagePosted {
         message_id: MessageId,
@@ -181,6 +185,8 @@ pub struct CreateRoomRequest {
     pub id: Option<RoomId>,
     #[serde(default)]
     pub title: String,
+    #[serde(default)]
+    pub max_concurrent_turns: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

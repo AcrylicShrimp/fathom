@@ -634,15 +634,22 @@ impl PromptEpoch {
                     )),
                 }]
             }
-            RoomEventKind::RoomMetadataUpdated { title } => vec![TimelineEntry {
-                seq: event.seq,
-                kind: TimelineEntryKind::StructuralDelta,
-                execution_id: None,
-                payload: TimelinePayload::UserLine(format!(
-                    "[seq={} ts={ts}] [contract_delta: room_metadata_updated] title={:?} (by `{}`)",
-                    event.seq, title, event.actor_id
-                )),
-            }],
+            RoomEventKind::RoomMetadataUpdated {
+                title,
+                max_concurrent_turns,
+            } => {
+                let turns_label =
+                    max_concurrent_turns.map_or_else(|| "unlimited".to_string(), |n| n.to_string());
+                vec![TimelineEntry {
+                    seq: event.seq,
+                    kind: TimelineEntryKind::StructuralDelta,
+                    execution_id: None,
+                    payload: TimelinePayload::UserLine(format!(
+                        "[seq={} ts={ts}] [contract_delta: room_metadata_updated] title={:?} max_concurrent_turns={turns_label} (by `{}`)",
+                        event.seq, title, event.actor_id
+                    )),
+                }]
+            }
             RoomEventKind::MessagePosted {
                 message_id,
                 content,
@@ -1390,7 +1397,7 @@ fn build_stable_prefix(
          - Strict Tool-Only Turn Contract: Every turn MUST invoke one or more API tools (`room__post_message`, `room__pass`, `room__compact`, or domain actions). Plain-text output without a tool call is invalid and rejected.\n\
          - To speak in the current room—or post directly to another room you participate in (listed under `Other Joined Rooms`)—call `room__post_message` (`content`, optional `room_id`, optional `in_reply_to`). Address or hand off to peers with `@actor_id`; when handing off across rooms, include self-contained context since peers only see messages in rooms they share.\n\
          - Room Isolation & Cross-Room State: Each room maintains an isolated message timeline and `history__*` scope—messages in one room are never visible in other rooms. Keep static identity and directives in `soul`, and persist mutable cross-room or per-run state in scoped `MemoryStore`s (`only_in_rooms`, key-based `memory__upsert_curated` overwrite, `memory__delete_curated` archive, `memory__update_store` / `memory__delete_store`).\n\
-         - Coordinating Multi-Room Workflows (`harness`): Before creating actors or rooms for a workflow, design its room topology, static vs mutable state boundaries (assign scoped `MemoryStore`s with clear key/reset conventions in `purpose`), and required `capability_domains` (`memory`, `history`, etc.) so participants remain self-sufficient.\n\
+         - Coordinating Multi-Room Workflows (`harness`): Before creating actors or rooms for a workflow, design its room topology (set `max_concurrent_turns: 1` for sequential discussions/games vs `null` for parallel work), static vs mutable state boundaries (assign scoped `MemoryStore`s with clear key/reset conventions in `purpose`), required `capability_domains` (`memory`, `history`, etc.) so participants remain self-sufficient, and `harness__create_schedule` (`after`/`interval`) deadlines whenever a phase or workflow must advance even if participants settle into silence (`room__pass`).\n\
          - If no reply or action is warranted (e.g., another peer handles it, nothing new on a scheduled check, or simple acknowledgment with no new action), call `room__pass`.\n\
          - When working history grows long or switching tasks, call `room__compact` (optional `focus`) to summarize older events cleanly.\n\
          - Workspace paths use `workspace://<alias>` or `workspace://<alias>/<subpath>`. Nested subdirectory `AGENTS.md` files inject automatically once when you access paths inside subdirectories.\n\
@@ -1406,6 +1413,7 @@ fn build_stable_prefix(
          ## Room Baseline Anchor\n\
          room_id: {}\n\
          title: {}\n\
+         max_concurrent_turns: {}\n\
          config_gen_id: {}\n\n\
          ## Assigned Capability Domains\n\
          {}\n\
@@ -1427,6 +1435,8 @@ fn build_stable_prefix(
         managed_agent.soul,
         room.id,
         room.title,
+        room.max_concurrent_turns
+            .map_or_else(|| "unlimited".to_string(), |n| n.to_string()),
         snapshot.gen_id,
         domains_section,
         serde_json::to_string_pretty(&participants_json).unwrap_or_else(|_| "[]".to_string()),
@@ -1671,6 +1681,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("room-dm")),
                     title: "DM".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("room");
@@ -1805,6 +1816,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("room-nested")),
                     title: "Nested".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("room");
@@ -1986,6 +1998,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("room-a")),
                     title: "Room A".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("room_a");
@@ -1995,6 +2008,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("room-b")),
                     title: "Room B".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("room_b");
@@ -2004,6 +2018,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("room-c")),
                     title: "Room C".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("room_c");

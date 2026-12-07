@@ -445,6 +445,7 @@ async fn compacted_history_recall_recovers_evicted_verbatim_detail_via_history_d
             CreateRoomRequest {
                 id: Some(RoomId::new("room-compact-recall")),
                 title: "Compact Recall".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");
@@ -667,6 +668,7 @@ async fn history_fts_backfill_on_existing_db_and_http_search_endpoint() {
                 CreateRoomRequest {
                     id: Some(room_backfill.clone()),
                     title: "Backfill Target".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("create room-backfill");
@@ -677,6 +679,7 @@ async fn history_fts_backfill_on_existing_db_and_http_search_endpoint() {
                 CreateRoomRequest {
                     id: Some(room_other.clone()),
                     title: "Other Room".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("create room-other");
@@ -812,6 +815,7 @@ async fn shell_domain_injects_detected_os_and_shell_into_prompt_and_tool_schema(
             CreateRoomRequest {
                 id: Some(RoomId::new("room-shell")),
                 title: "Shell Runtime".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");

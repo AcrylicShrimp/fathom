@@ -72,6 +72,7 @@ impl RoomRuntime {
                 let handle = spawn_room_kernel(
                     room.id.clone(),
                     room.last_seq,
+                    room.max_concurrent_turns,
                     participants,
                     control.clone(),
                     registry.clone(),
@@ -110,10 +111,15 @@ impl RoomRuntime {
                                             .into_iter()
                                             .filter(|(_, joined_seq)| *joined_seq < first_seq)
                                             .collect::<Vec<(ActorId, u64)>>();
+                                        let max_concurrent_turns = control
+                                            .get_room_internal(&room_id)
+                                            .ok()
+                                            .and_then(|r| r.max_concurrent_turns);
                                         let baseline_seq = first_seq.saturating_sub(1);
                                         let handle = spawn_room_kernel(
                                             room_id.clone(),
                                             baseline_seq,
+                                            max_concurrent_turns,
                                             participants,
                                             control.clone(),
                                             registry.clone(),
@@ -211,6 +217,7 @@ fn ensure_room_kernel(
     let handle = spawn_room_kernel(
         room.id.clone(),
         room.last_seq,
+        room.max_concurrent_turns,
         participants,
         control.clone(),
         registry.clone(),

@@ -354,6 +354,10 @@ fn draw_center_header(frame: &mut Frame<'_>, area: Rect, state: &WorkbenchState)
         } else {
             String::new()
         };
+        let turns_tag = rs
+            .room
+            .max_concurrent_turns
+            .map_or_else(String::new, |n| format!(" | turns: {n}"));
         let status_tag = match &srv.status {
             ServerConnStatus::Connected => String::new(),
             ServerConnStatus::Connecting => " [connecting]".to_string(),
@@ -362,7 +366,7 @@ fn draw_center_header(frame: &mut Frame<'_>, area: Rect, state: &WorkbenchState)
         };
 
         let left = format!(
-            " {} / #{}{}  ({} actors){ws}{agent_tag}{exec_tag}{status_tag}",
+            " {} / #{}{}  ({} actors){ws}{turns_tag}{agent_tag}{exec_tag}{status_tag}",
             key.server_id,
             key.room_id,
             title_suffix,

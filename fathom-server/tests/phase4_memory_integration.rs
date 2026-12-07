@@ -413,6 +413,7 @@ async fn scheduled_curator_in_system_room_consolidates_friction_and_propagates_d
             CreateRoomRequest {
                 id: Some(RoomId::new("room-work")),
                 title: "Work".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room-work");
@@ -805,6 +806,7 @@ async fn memory_domain_enforces_sole_external_actor_privacy_across_dm_team_and_s
             CreateRoomRequest {
                 id: Some(RoomId::new("team-priv-check")),
                 title: "Team Privacy".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create team");
@@ -911,6 +913,7 @@ async fn memory_domain_enforces_sole_external_actor_privacy_across_dm_team_and_s
             CreateRoomRequest {
                 id: Some(RoomId::new("dm-priv-check")),
                 title: "DM Privacy".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create dm");
@@ -1115,6 +1118,7 @@ async fn memory_domain_curated_delete_archives_to_fts5_and_enforces_budgets_poli
             CreateRoomRequest {
                 id: Some(RoomId::new("room-budget")),
                 title: "Budget".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");

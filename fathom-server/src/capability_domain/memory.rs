@@ -1045,6 +1045,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("team-room")),
                     title: "Team".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("team");
@@ -1073,6 +1074,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("dm-room")),
                     title: "DM".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("dm");
@@ -1292,6 +1294,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("room-a")),
                     title: "Room A".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("room_a");
@@ -1301,6 +1304,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("room-b")),
                     title: "Room B".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("room_b");
@@ -1310,6 +1314,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("room-c")),
                     title: "Room C".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("room_c");

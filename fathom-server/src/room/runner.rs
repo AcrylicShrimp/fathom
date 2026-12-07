@@ -28,6 +28,7 @@ use crate::control::ControlPlane;
 use crate::scheduler::ScheduledTurnOutcome;
 use crate::util::{new_id, truncate_utf8_preview};
 
+use super::kernel::KernelCommand;
 use super::runtime::RoomRuntimeConfig;
 
 const MAX_SEMANTIC_RETRIES_PER_TURN: usize = 2;
@@ -58,6 +59,7 @@ impl RunnerHandle {
 pub(super) enum RunnerCommand {
     Wake {
         target_seq: u64,
+        dispatch_id: u64,
     },
     ScheduledTurn {
         schedule: Box<Schedule>,
@@ -76,12 +78,17 @@ type PendingScheduledTurn = (Box<Schedule>, i64, oneshot::Sender<ScheduledTurnOu
 fn apply_runner_command(
     cmd: RunnerCommand,
     pending_wake_seq: &mut u64,
+    pending_dispatch_id: &mut u64,
     pending_compact: &mut Option<(CompactionTrigger, Option<String>)>,
     pending_schedules: &mut VecDeque<PendingScheduledTurn>,
 ) -> bool {
     match cmd {
-        RunnerCommand::Wake { target_seq } => {
+        RunnerCommand::Wake {
+            target_seq,
+            dispatch_id,
+        } => {
             *pending_wake_seq = (*pending_wake_seq).max(target_seq);
+            *pending_dispatch_id = (*pending_dispatch_id).max(dispatch_id);
             true
         }
         RunnerCommand::ScheduledTurn {
@@ -102,6 +109,7 @@ fn apply_runner_command(
 
 struct TurnSummary {
     last_seen_seq: u64,
+    last_posted_seq: u64,
     posted_messages: usize,
     executions_started: usize,
     called_pass: bool,
@@ -119,6 +127,7 @@ pub(super) fn spawn_runner(
     registry: CapabilityDomainRegistry,
     responses: ModelClient,
     config: RoomRuntimeConfig,
+    kernel_tx: mpsc::UnboundedSender<KernelCommand>,
 ) -> RunnerHandle {
     let (tx, rx) = mpsc::unbounded_channel();
     let cancel_map = Arc::new(Mutex::new(BTreeMap::new()));
@@ -132,6 +141,7 @@ pub(super) fn spawn_runner(
             registry,
             responses,
             config,
+            kernel_tx,
             epoch: None,
             pending_mid_turn_window: None,
             cancel_map: cancel_map_for_task,
@@ -149,12 +159,30 @@ struct ManagedAgentRunner {
     registry: CapabilityDomainRegistry,
     responses: ModelClient,
     config: RoomRuntimeConfig,
+    kernel_tx: mpsc::UnboundedSender<KernelCommand>,
     epoch: Option<PromptEpoch>,
     pending_mid_turn_window: Option<(u64, u64)>,
     cancel_map: Arc<Mutex<BTreeMap<ExecutionId, AbortHandle>>>,
 }
 
 impl ManagedAgentRunner {
+    fn ack_wake_if_pending(
+        &self,
+        pending_dispatch_id: u64,
+        acked_dispatch_id: &mut u64,
+        pending_posted_seq: &mut u64,
+    ) {
+        if *acked_dispatch_id < pending_dispatch_id {
+            let posted_through_seq = std::mem::take(pending_posted_seq);
+            let _ = self.kernel_tx.send(KernelCommand::WakeCompleted {
+                actor_id: self.actor_id.clone(),
+                dispatch_id: pending_dispatch_id,
+                posted_through_seq,
+            });
+            *acked_dispatch_id = pending_dispatch_id;
+        }
+    }
+
     async fn run(
         &mut self,
         mut rx: mpsc::UnboundedReceiver<RunnerCommand>,
@@ -167,10 +195,21 @@ impl ManagedAgentRunner {
             initial_last_seq
         };
         let mut pending_wake_seq = initial_last_seq;
+        let mut pending_dispatch_id = 0u64;
+        let mut acked_dispatch_id = 0u64;
+        let mut pending_posted_seq = 0u64;
         let mut pending_compact: Option<(CompactionTrigger, Option<String>)> = None;
         let mut pending_schedules: VecDeque<PendingScheduledTurn> = VecDeque::new();
 
         loop {
+            if pending_wake_seq <= last_processed_seq {
+                self.ack_wake_if_pending(
+                    pending_dispatch_id,
+                    &mut acked_dispatch_id,
+                    &mut pending_posted_seq,
+                );
+            }
+
             if let Some((trigger, focus)) = pending_compact.take() {
                 self.run_external_compaction(trigger, focus).await;
                 continue;
@@ -182,6 +221,7 @@ impl ManagedAgentRunner {
                         if !apply_runner_command(
                             cmd,
                             &mut pending_wake_seq,
+                            &mut pending_dispatch_id,
                             &mut pending_compact,
                             &mut pending_schedules,
                         ) {
@@ -197,12 +237,26 @@ impl ManagedAgentRunner {
                 if !apply_runner_command(
                     cmd,
                     &mut pending_wake_seq,
+                    &mut pending_dispatch_id,
                     &mut pending_compact,
                     &mut pending_schedules,
                 ) {
+                    self.ack_wake_if_pending(
+                        pending_dispatch_id,
+                        &mut acked_dispatch_id,
+                        &mut pending_posted_seq,
+                    );
                     self.abort_all_executions();
                     return;
                 }
+            }
+
+            if pending_wake_seq <= last_processed_seq {
+                self.ack_wake_if_pending(
+                    pending_dispatch_id,
+                    &mut acked_dispatch_id,
+                    &mut pending_posted_seq,
+                );
             }
 
             if pending_compact.is_some() {
@@ -214,6 +268,7 @@ impl ManagedAgentRunner {
                 last_processed_seq = last_processed_seq
                     .max(summary.last_seen_seq)
                     .max(pending_wake_seq);
+                pending_posted_seq = pending_posted_seq.max(summary.last_posted_seq);
             } else if let Some((schedule, fired_at_ms, reply_tx)) = pending_schedules.pop_front() {
                 let (last_seen_seq, outcome) =
                     self.run_scheduled_turn(&schedule, fired_at_ms).await;
@@ -227,12 +282,26 @@ impl ManagedAgentRunner {
                 if !apply_runner_command(
                     cmd,
                     &mut pending_wake_seq,
+                    &mut pending_dispatch_id,
                     &mut pending_compact,
                     &mut pending_schedules,
                 ) {
+                    self.ack_wake_if_pending(
+                        pending_dispatch_id,
+                        &mut acked_dispatch_id,
+                        &mut pending_posted_seq,
+                    );
                     self.abort_all_executions();
                     return;
                 }
+            }
+
+            if pending_wake_seq <= last_processed_seq {
+                self.ack_wake_if_pending(
+                    pending_dispatch_id,
+                    &mut acked_dispatch_id,
+                    &mut pending_posted_seq,
+                );
             }
 
             if pending_wake_seq <= last_processed_seq
@@ -243,6 +312,11 @@ impl ManagedAgentRunner {
             }
         }
 
+        self.ack_wake_if_pending(
+            pending_dispatch_id,
+            &mut acked_dispatch_id,
+            &mut pending_posted_seq,
+        );
         self.abort_all_executions();
     }
 
@@ -304,6 +378,7 @@ impl ManagedAgentRunner {
         let mut transient_notes: Vec<String> = Vec::new();
         let mut summary = TurnSummary {
             last_seen_seq: self.epoch.as_ref().map_or(0, |e| e.last_seen_seq),
+            last_posted_seq: 0,
             posted_messages: 0,
             executions_started: 0,
             called_pass: false,
@@ -768,11 +843,12 @@ impl ManagedAgentRunner {
                         Ok(committed) => {
                             posted_message = true;
                             summary.posted_messages += count;
-                            if let Some(own_post_seq) = committed.last().map(|ev| ev.seq)
-                                && own_post_seq > prompt_seen_seq.saturating_add(1)
-                            {
-                                self.pending_mid_turn_window =
-                                    Some((prompt_seen_seq, own_post_seq));
+                            if let Some(own_post_seq) = committed.last().map(|ev| ev.seq) {
+                                summary.last_posted_seq = summary.last_posted_seq.max(own_post_seq);
+                                if own_post_seq > prompt_seen_seq.saturating_add(1) {
+                                    self.pending_mid_turn_window =
+                                        Some((prompt_seen_seq, own_post_seq));
+                                }
                             }
                         }
                         Err(err) => {

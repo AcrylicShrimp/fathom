@@ -393,6 +393,7 @@ async fn scenario_e_agent_creates_updates_inspects_and_deletes_schedule_via_harn
             CreateRoomRequest {
                 id: Some(RoomId::new("room-e")),
                 title: "Scenario E".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");
@@ -564,6 +565,7 @@ async fn scenario_d_self_management_config_swap_contract_delta_cas_conflict_and_
             CreateRoomRequest {
                 id: Some(RoomId::new("room-d")),
                 title: "Scenario D".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");
@@ -810,6 +812,7 @@ async fn harness_domain_enforces_policy_evaluator_without_bypass() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-pol")),
                 title: "Policy Enforcement".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");
@@ -947,6 +950,7 @@ async fn agent_orchestrates_workspace_teammate_and_room_atomically_via_harness()
             CreateRoomRequest {
                 id: Some(RoomId::new("room-orch")),
                 title: "Orchestrator".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");
@@ -1112,6 +1116,7 @@ async fn harness_runtime_controls_cancel_execution_and_compact_room() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-ctrl")),
                 title: "Runtime Controls".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");

@@ -299,6 +299,7 @@ async fn room_atomic_batch_alias_collision_and_reattach() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-a")),
                 title: "Engineering".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");
@@ -521,6 +522,7 @@ async fn memory_store_budgets_fts5_and_sole_external_actor_privacy_invariant() {
             CreateRoomRequest {
                 id: Some(RoomId::new("dm-alice")),
                 title: "DM".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("dm room");
@@ -556,6 +558,7 @@ async fn memory_store_budgets_fts5_and_sole_external_actor_privacy_invariant() {
             CreateRoomRequest {
                 id: Some(RoomId::new("team-room")),
                 title: "Team".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("team room");
@@ -591,6 +594,7 @@ async fn memory_store_budgets_fts5_and_sole_external_actor_privacy_invariant() {
             CreateRoomRequest {
                 id: Some(RoomId::new("ci-room")),
                 title: "CI".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("ci room");
@@ -792,6 +796,7 @@ async fn end_to_end_http_auth_policy_schedules_and_sse_streaming() {
         .json(&CreateRoomRequest {
             id: Some(RoomId::new("lobby")),
             title: "Lobby".to_string(),
+            max_concurrent_turns: None,
         })
         .send()
         .await

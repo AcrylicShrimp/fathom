@@ -14,7 +14,22 @@ use super::sanitize_fts_query;
 use crate::error::AppError;
 use crate::util::{new_id, now_unix_ms};
 
-pub fn create_room(conn: &Connection, id: Option<RoomId>, title: &str) -> Result<Room, AppError> {
+fn validate_max_concurrent_turns(value: Option<u32>) -> Result<Option<i64>, AppError> {
+    match value {
+        Some(0) => Err(AppError::BadRequest(
+            "max_concurrent_turns must be >= 1 when set".to_string(),
+        )),
+        Some(n) => Ok(Some(i64::from(n))),
+        None => Ok(None),
+    }
+}
+
+pub fn create_room(
+    conn: &Connection,
+    id: Option<RoomId>,
+    title: &str,
+    max_concurrent_turns: Option<u32>,
+) -> Result<Room, AppError> {
     let id = match id {
         Some(id) if !id.as_str().trim().is_empty() => id,
         Some(_) => {
@@ -24,11 +39,12 @@ pub fn create_room(conn: &Connection, id: Option<RoomId>, title: &str) -> Result
         }
         None => RoomId::new(new_id("room")),
     };
+    let db_max_concurrent_turns = validate_max_concurrent_turns(max_concurrent_turns)?;
     let created_at_unix_ms = now_unix_ms();
 
     let result = conn.execute(
-        "INSERT INTO rooms (id, title, created_at_ms, last_seq) VALUES (?1, ?2, ?3, 0)",
-        params![id.as_str(), title, created_at_unix_ms],
+        "INSERT INTO rooms (id, title, created_at_ms, max_concurrent_turns, last_seq) VALUES (?1, ?2, ?3, ?4, 0)",
+        params![id.as_str(), title, created_at_unix_ms, db_max_concurrent_turns],
     );
     match result {
         Ok(_) => Ok(Room {
@@ -37,6 +53,7 @@ pub fn create_room(conn: &Connection, id: Option<RoomId>, title: &str) -> Result
             created_at_unix_ms,
             participants: BTreeSet::new(),
             workspaces: BTreeMap::new(),
+            max_concurrent_turns,
             last_seq: 0,
         }),
         Err(rusqlite::Error::SqliteFailure(inner, _))
@@ -49,20 +66,22 @@ pub fn create_room(conn: &Connection, id: Option<RoomId>, title: &str) -> Result
 }
 
 pub fn list_rooms(conn: &Connection) -> Result<Vec<Room>, AppError> {
-    let mut stmt =
-        conn.prepare("SELECT id, title, created_at_ms, last_seq FROM rooms ORDER BY id ASC")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, title, created_at_ms, max_concurrent_turns, last_seq FROM rooms ORDER BY id ASC",
+    )?;
     let rows = stmt.query_map([], |row| {
         Ok((
             RoomId::new(row.get::<_, String>(0)?),
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)? as u64,
+            row.get::<_, Option<i64>>(3)?.map(|v| v as u32),
+            row.get::<_, i64>(4)? as u64,
         ))
     })?;
 
     let mut rooms = Vec::new();
     for row in rows {
-        let (id, title, created_at_unix_ms, last_seq) = row?;
+        let (id, title, created_at_unix_ms, max_concurrent_turns, last_seq) = row?;
         let participants = load_participants(conn, &id)?;
         let workspaces = load_room_workspaces(conn, &id)?;
         rooms.push(Room {
@@ -71,6 +90,7 @@ pub fn list_rooms(conn: &Connection) -> Result<Vec<Room>, AppError> {
             created_at_unix_ms,
             participants,
             workspaces,
+            max_concurrent_turns,
             last_seq,
         });
     }
@@ -105,14 +125,15 @@ pub fn list_actor_rooms(
 pub fn get_room(conn: &Connection, room_id: &RoomId) -> Result<Room, AppError> {
     let row = conn
         .query_row(
-            "SELECT id, title, created_at_ms, last_seq FROM rooms WHERE id = ?1",
+            "SELECT id, title, created_at_ms, max_concurrent_turns, last_seq FROM rooms WHERE id = ?1",
             params![room_id.as_str()],
             |row| {
                 Ok((
                     RoomId::new(row.get::<_, String>(0)?),
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)? as u64,
+                    row.get::<_, Option<i64>>(3)?.map(|v| v as u32),
+                    row.get::<_, i64>(4)? as u64,
                 ))
             },
         )
@@ -127,7 +148,8 @@ pub fn get_room(conn: &Connection, room_id: &RoomId) -> Result<Room, AppError> {
         created_at_unix_ms: row.2,
         participants,
         workspaces,
-        last_seq: row.3,
+        max_concurrent_turns: row.3,
+        last_seq: row.4,
     })
 }
 
@@ -568,12 +590,19 @@ fn apply_event_projection_tx(
                 alias: normalized_alias,
             })
         }
-        RoomEventKind::RoomMetadataUpdated { title } => {
+        RoomEventKind::RoomMetadataUpdated {
+            title,
+            max_concurrent_turns,
+        } => {
+            let db_max_concurrent_turns = validate_max_concurrent_turns(max_concurrent_turns)?;
             tx.execute(
-                "UPDATE rooms SET title = ?1 WHERE id = ?2",
-                params![title, room_id.as_str()],
+                "UPDATE rooms SET title = ?1, max_concurrent_turns = ?2 WHERE id = ?3",
+                params![title, db_max_concurrent_turns, room_id.as_str()],
             )?;
-            Ok(RoomEventKind::RoomMetadataUpdated { title })
+            Ok(RoomEventKind::RoomMetadataUpdated {
+                title,
+                max_concurrent_turns,
+            })
         }
         other => Ok(other),
     }

@@ -188,6 +188,11 @@ impl CapabilityDomain for HarnessDomain {
                     "properties": {
                         "id": { "type": "string" },
                         "title": { "type": "string" },
+                        "max_concurrent_turns": {
+                            "type": ["integer", "null"],
+                            "minimum": 1,
+                            "description": "Maximum number of managed agents allowed to run wake turns concurrently in this room (1 = strict turn-by-turn; null = unlimited parallel)."
+                        },
                         "participant_ids": {
                             "type": "array",
                             "items": { "type": "string" }
@@ -212,12 +217,17 @@ impl CapabilityDomain for HarnessDomain {
             CapabilityActionDefinition {
                 key: HARNESS_UPDATE_ROOM_KEY,
                 action_name: "update_room",
-                description: "Atomically update room title, attach/detach workspaces, and add/remove participants (defaults to current room).",
+                description: "Atomically update room title, max_concurrent_turns, attach/detach workspaces, and add/remove participants (defaults to current room).",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "room_id": { "type": "string" },
                         "title": { "type": "string" },
+                        "max_concurrent_turns": {
+                            "type": ["integer", "null"],
+                            "minimum": 1,
+                            "description": "Maximum number of managed agents allowed to run wake turns concurrently in this room (1 = strict turn-by-turn; null = unlimited parallel)."
+                        },
                         "add_participants": {
                             "type": "array",
                             "items": { "type": "string" }
@@ -681,6 +691,8 @@ struct CreateRoomArgs {
     id: Option<String>,
     title: String,
     #[serde(default)]
+    max_concurrent_turns: Option<u32>,
+    #[serde(default)]
     participant_ids: Vec<String>,
     #[serde(default)]
     workspaces: Vec<WorkspaceBindingArg>,
@@ -691,6 +703,8 @@ struct CreateRoomArgs {
 struct UpdateRoomArgs {
     room_id: Option<String>,
     title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    max_concurrent_turns: Option<Option<u32>>,
     #[serde(default)]
     add_participants: Vec<String>,
     #[serde(default)]
@@ -1112,6 +1126,10 @@ impl HarnessDomain {
             });
         }
 
+        if args.max_concurrent_turns == Some(0) {
+            return Err(invalid_args("`max_concurrent_turns` must be >= 1 or null"));
+        }
+
         let room = self
             .control
             .create_room(
@@ -1119,6 +1137,7 @@ impl HarnessDomain {
                 CreateRoomRequest {
                     id,
                     title: args.title,
+                    max_concurrent_turns: args.max_concurrent_turns,
                 },
             )
             .map_err(map_app_error)?;
@@ -1153,8 +1172,22 @@ impl HarnessDomain {
         };
 
         let mut events = Vec::new();
-        if let Some(title) = args.title {
-            events.push(RoomEventKind::RoomMetadataUpdated { title });
+        if args.title.is_some() || args.max_concurrent_turns.is_some() {
+            if args.max_concurrent_turns == Some(Some(0)) {
+                return Err(invalid_args("`max_concurrent_turns` must be >= 1 or null"));
+            }
+            let current = self
+                .control
+                .get_room(caller, &room_id)
+                .map_err(map_app_error)?;
+            let title = args.title.unwrap_or(current.title);
+            let max_concurrent_turns = args
+                .max_concurrent_turns
+                .unwrap_or(current.max_concurrent_turns);
+            events.push(RoomEventKind::RoomMetadataUpdated {
+                title,
+                max_concurrent_turns,
+            });
         }
         for ws in args.detach_workspaces {
             events.push(RoomEventKind::WorkspaceDetached {
@@ -1853,6 +1886,10 @@ fn format_schedule_line(s: &Schedule) -> String {
     )
 }
 
+fn format_max_concurrent_turns(value: Option<u32>) -> String {
+    value.map_or_else(|| "unlimited".to_string(), |n| n.to_string())
+}
+
 fn format_room_summary(room: &Room) -> String {
     let participants: Vec<&str> = room.participants.iter().map(ActorId::as_str).collect();
     let workspaces: Vec<String> = room
@@ -1861,8 +1898,13 @@ fn format_room_summary(room: &Room) -> String {
         .map(|(alias, ws)| format!("{alias}:{}", ws.workspace_id))
         .collect();
     format!(
-        "{} | title={:?} | last_seq={} | participants={:?} | workspaces={:?}",
-        room.id, room.title, room.last_seq, participants, workspaces
+        "{} | title={:?} | max_concurrent_turns={} | last_seq={} | participants={:?} | workspaces={:?}",
+        room.id,
+        room.title,
+        format_max_concurrent_turns(room.max_concurrent_turns),
+        room.last_seq,
+        participants,
+        workspaces
     )
 }
 
@@ -1879,8 +1921,13 @@ fn format_room_detail(room: &Room) -> String {
         })
         .collect();
     format!(
-        "room_id: {}\ntitle: {:?}\nlast_seq: {}\nparticipants: {:?}\nworkspaces: {:?}",
-        room.id, room.title, room.last_seq, participants, workspaces
+        "room_id: {}\ntitle: {:?}\nmax_concurrent_turns: {}\nlast_seq: {}\nparticipants: {:?}\nworkspaces: {:?}",
+        room.id,
+        room.title,
+        format_max_concurrent_turns(room.max_concurrent_turns),
+        room.last_seq,
+        participants,
+        workspaces
     )
 }
 
@@ -1948,8 +1995,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        HARNESS_LIST_MODEL_CATALOG_KEY, HARNESS_UPDATE_GLOBAL_CONFIG_KEY,
-        HARNESS_UPSERT_MANAGED_AGENT_KEY, HarnessDomain,
+        HARNESS_CREATE_ROOM_KEY, HARNESS_LIST_MODEL_CATALOG_KEY, HARNESS_UPDATE_GLOBAL_CONFIG_KEY,
+        HARNESS_UPDATE_ROOM_KEY, HARNESS_UPSERT_MANAGED_AGENT_KEY, HarnessDomain,
     };
     use crate::control::ControlPlane;
     use axum::Router;
@@ -2256,5 +2303,126 @@ mod tests {
             .await;
         let cached_out = cached_res.outcome.expect("read cached catalog");
         assert!(cached_out.output.contains("gemini-4-hydrogen"));
+    }
+
+    #[tokio::test]
+    async fn harness_room_tools_manage_and_validate_max_concurrent_turns() {
+        let dir = tempdir().expect("tempdir");
+        let (control, _) =
+            ControlPlane::open(&dir.path().join("fathom.db"), "127.0.0.1:0").expect("open control");
+        let admin = ActorId::new("admin");
+        let arch = ActorId::new("architect");
+        control
+            .create_actor(
+                &admin,
+                CreateActorRequest {
+                    parent_gen_id: 1,
+                    reason: "add architect".to_string(),
+                    id: arch.clone(),
+                    display_name: "Architect".to_string(),
+                    profile: "Coordinator".to_string(),
+                    debounce_ms: 0,
+                    disabled: false,
+                    managed_agent: Some(UpsertManagedAgentInput {
+                        soul: "Manage rooms.".to_string(),
+                        model_profile_id: None,
+                        capability_domains: BTreeSet::from(["harness".to_string()]),
+                    }),
+                },
+            )
+            .expect("create architect");
+
+        let domain = HarnessDomain::new(control.clone());
+
+        // Reject 0 on create_room.
+        let invalid_create = domain
+            .execute(
+                ctx("architect"),
+                HARNESS_CREATE_ROOM_KEY,
+                json!({
+                    "id": "room-zero",
+                    "title": "Invalid",
+                    "max_concurrent_turns": 0
+                }),
+            )
+            .await;
+        assert!(matches!(
+            invalid_create.outcome,
+            Err(ActionError::InputError(err)) if err.code == "invalid_args"
+        ));
+
+        // Create room with max_concurrent_turns = 1.
+        let create_res = domain
+            .execute(
+                ctx("architect"),
+                HARNESS_CREATE_ROOM_KEY,
+                json!({
+                    "id": "mafia-plaza",
+                    "title": "Mafia Plaza",
+                    "max_concurrent_turns": 1,
+                    "participant_ids": ["admin", "architect"]
+                }),
+            )
+            .await;
+        let create_out = create_res.outcome.expect("create room");
+        assert!(create_out.output.contains("max_concurrent_turns: 1"));
+        let room_id = fathom_protocol::RoomId::new("mafia-plaza");
+        assert_eq!(
+            control
+                .get_room(&admin, &room_id)
+                .expect("get")
+                .max_concurrent_turns,
+            Some(1)
+        );
+
+        // Title-only update preserves existing max_concurrent_turns = Some(1).
+        let title_update = domain
+            .execute(
+                ctx("architect"),
+                HARNESS_UPDATE_ROOM_KEY,
+                json!({
+                    "room_id": "mafia-plaza",
+                    "title": "Mafia Plaza Day 1"
+                }),
+            )
+            .await;
+        let title_out = title_update.outcome.expect("title update");
+        assert!(title_out.output.contains("max_concurrent_turns: 1"));
+        let room_after_title = control.get_room(&admin, &room_id).expect("get");
+        assert_eq!(room_after_title.title, "Mafia Plaza Day 1");
+        assert_eq!(room_after_title.max_concurrent_turns, Some(1));
+
+        // Reject 0 on update_room.
+        let invalid_update = domain
+            .execute(
+                ctx("architect"),
+                HARNESS_UPDATE_ROOM_KEY,
+                json!({
+                    "room_id": "mafia-plaza",
+                    "max_concurrent_turns": 0
+                }),
+            )
+            .await;
+        assert!(matches!(
+            invalid_update.outcome,
+            Err(ActionError::InputError(err)) if err.code == "invalid_args"
+        ));
+
+        // Clear to null (unlimited) while preserving title.
+        let clear_update = domain
+            .execute(
+                ctx("architect"),
+                HARNESS_UPDATE_ROOM_KEY,
+                json!({
+                    "room_id": "mafia-plaza",
+                    "max_concurrent_turns": null
+                }),
+            )
+            .await;
+        let clear_out = clear_update.outcome.expect("clear max_concurrent_turns");
+        assert!(clear_out.output.contains("max_concurrent_turns: unlimited"));
+        let room_cleared = control.get_room(&admin, &room_id).expect("get");
+        assert_eq!(room_cleared.title, "Mafia Plaza Day 1");
+        assert_eq!(room_cleared.max_concurrent_turns, None);
     }
 }

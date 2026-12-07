@@ -570,10 +570,17 @@ fn render_history_event(event: &RoomEvent) -> Option<String> {
         } => Some(format!(
             "{prefix} workspace_detached alias=`{alias}` workspace_id=`{workspace_id}`"
         )),
-        RoomEventKind::RoomMetadataUpdated { title } => Some(format!(
-            "{prefix} room_metadata_updated title={title:?} by=`{}`",
-            event.actor_id
-        )),
+        RoomEventKind::RoomMetadataUpdated {
+            title,
+            max_concurrent_turns,
+        } => {
+            let turns_label =
+                max_concurrent_turns.map_or_else(|| "unlimited".to_string(), |n| n.to_string());
+            Some(format!(
+                "{prefix} room_metadata_updated title={title:?} max_concurrent_turns={turns_label} by=`{}`",
+                event.actor_id
+            ))
+        }
         RoomEventKind::ExecutionStarted {
             execution_id,
             agent_id,
@@ -701,6 +708,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("room-a")),
                     title: "A".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("room a");
@@ -710,6 +718,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("room-b")),
                     title: "B".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("room b");
@@ -817,6 +826,7 @@ mod tests {
                 CreateRoomRequest {
                     id: Some(RoomId::new("room-hist")),
                     title: "History".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("room");

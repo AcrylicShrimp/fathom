@@ -350,6 +350,7 @@ async fn after_schedule_fires_once_auto_disables_and_records_responded() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-after")),
                 title: "After Test".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");
@@ -447,6 +448,7 @@ async fn interval_quiet_pass_preserves_room_timeline_and_prompt_prefix() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-interval")),
                 title: "Interval Quiet Pass".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");
@@ -587,6 +589,7 @@ async fn at_schedule_fires_once_and_auto_disables() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-at")),
                 title: "At Test".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");
@@ -675,6 +678,7 @@ async fn ineligible_targets_record_skipped_without_calling_model() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-skip")),
                 title: "Skip Test".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");
@@ -743,6 +747,7 @@ async fn failed_scheduled_turn_records_failed_and_friction() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-fail")),
                 title: "Fail Test".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");
@@ -823,6 +828,7 @@ async fn schedule_validation_rejects_malformed_specs_and_timezones() {
             CreateRoomRequest {
                 id: Some(RoomId::new("room-validate")),
                 title: "Validate".to_string(),
+                max_concurrent_turns: None,
             },
         )
         .expect("create room");
@@ -897,6 +903,7 @@ async fn persisted_schedule_fires_after_server_restart() {
                 CreateRoomRequest {
                     id: Some(RoomId::new("room-persist")),
                     title: "Persist".to_string(),
+                    max_concurrent_turns: None,
                 },
             )
             .expect("create room");

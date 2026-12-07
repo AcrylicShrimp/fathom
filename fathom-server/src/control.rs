@@ -560,8 +560,9 @@ impl ControlPlane {
 
     pub fn create_room(&self, caller: &ActorId, req: CreateRoomRequest) -> Result<Room, AppError> {
         self.authorize(caller, "rooms.create", None)?;
-        self.store
-            .with_conn(|conn| store_rooms::create_room(conn, req.id, &req.title))
+        self.store.with_conn(|conn| {
+            store_rooms::create_room(conn, req.id, &req.title, req.max_concurrent_turns)
+        })
     }
 
     pub fn list_rooms(&self, caller: &ActorId) -> Result<Vec<Room>, AppError> {
