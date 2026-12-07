@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use fathom_protocol::{
-    Actor, ActorId, CommitConfigGenerationRequest, ModelProfile, Room, RoomEventKind, RoomId,
+    Actor, ActorId, CommitConfigGenerationRequest, ModelApi, ModelProfile, Room, RoomEventKind,
+    RoomId,
 };
 
 use crate::api::FathomClient;
@@ -21,6 +22,7 @@ pub const STARTER_AGENT_ID: &str = "fathom";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalModelBootstrap {
+    pub api: ModelApi,
     pub base_url: String,
     pub model: String,
     pub api_key_env: Option<String>,
@@ -187,43 +189,55 @@ pub async fn bootstrap_local_server_with_starter_agent(
     let mut payload = exported.generation.payload;
     let gen_id = exported.generation.gen_id;
 
+    let default_context_window = cfg.context_window.or(Some(match cfg.api {
+        ModelApi::Gemini => 1_048_576,
+        ModelApi::OpenResponses => 32_768,
+    }));
+    let api_key_env = cfg
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let make_profile = |id: &str,
+                        temp: Option<f32>,
+                        max_tokens: Option<u32>,
+                        effort: Option<String>| ModelProfile {
+        id: id.to_string(),
+        api: cfg.api,
+        base_url: cfg.base_url.trim().to_string(),
+        model: cfg.model.trim().to_string(),
+        api_key_env: api_key_env.clone(),
+        temperature: temp,
+        max_tokens,
+        context_window: default_context_window,
+        reasoning_effort: effort,
+    };
+
     let mut model_profiles = BTreeMap::new();
     model_profiles.insert(
         "default".to_string(),
-        ModelProfile {
-            id: "default".to_string(),
-            base_url: cfg.base_url.trim().to_string(),
-            model: cfg.model.trim().to_string(),
-            api_key_env: cfg
-                .api_key_env
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            temperature: Some(0.2),
-            max_tokens: None,
-            context_window: cfg.context_window.or(Some(32_768)),
-            reasoning_effort: cfg.reasoning_effort.clone(),
-        },
+        make_profile("default", Some(0.2), None, cfg.reasoning_effort.clone()),
     );
     model_profiles.insert(
         "router".to_string(),
-        ModelProfile {
-            id: "router".to_string(),
-            base_url: cfg.base_url.trim().to_string(),
-            model: cfg.model.trim().to_string(),
-            api_key_env: cfg
-                .api_key_env
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            temperature: Some(0.0),
-            max_tokens: Some(512),
-            context_window: cfg.context_window.or(Some(32_768)),
-            reasoning_effort: Some("low".to_string()),
-        },
+        make_profile("router", Some(0.0), Some(512), Some("low".to_string())),
     );
+    if cfg.api == ModelApi::Gemini {
+        let (med_id, low_id) = if cfg.model.trim() == "gemini-4-hydrogen" {
+            ("hydrogen-medium", "hydrogen-low")
+        } else {
+            ("medium", "low")
+        };
+        model_profiles.insert(
+            med_id.to_string(),
+            make_profile(med_id, Some(0.2), None, Some("medium".to_string())),
+        );
+        model_profiles.insert(
+            low_id.to_string(),
+            make_profile(low_id, Some(0.2), None, Some("low".to_string())),
+        );
+    }
 
     payload.global.default_model_profile_id = "default".to_string();
     payload.global.router_model_profile_id = Some("router".to_string());

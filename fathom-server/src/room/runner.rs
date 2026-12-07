@@ -17,8 +17,8 @@ use tokio::time::Instant;
 use crate::agent::compaction::{
     CompactionBudget, build_fallback_drop_summary, summarize_compaction_plan,
 };
+use crate::agent::model::ModelClient;
 use crate::agent::prompt::PromptEpoch;
-use crate::agent::responses::OpenResponsesClient;
 use crate::capability_domain::{
     ACTION_BACKGROUND_KEY, CapabilityDomainRegistry, ROOM_COMPACT_TOOL_NAME, ROOM_PASS_TOOL_NAME,
     ROOM_POST_MESSAGE_TOOL_NAME,
@@ -116,7 +116,7 @@ pub(super) fn spawn_runner(
     initial_wake: bool,
     control: ControlPlane,
     registry: CapabilityDomainRegistry,
-    responses: OpenResponsesClient,
+    responses: ModelClient,
     config: RoomRuntimeConfig,
 ) -> RunnerHandle {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -145,7 +145,7 @@ struct ManagedAgentRunner {
     actor_id: ActorId,
     control: ControlPlane,
     registry: CapabilityDomainRegistry,
-    responses: OpenResponsesClient,
+    responses: ModelClient,
     config: RoomRuntimeConfig,
     epoch: Option<PromptEpoch>,
     cancel_map: Arc<Mutex<BTreeMap<ExecutionId, AbortHandle>>>,

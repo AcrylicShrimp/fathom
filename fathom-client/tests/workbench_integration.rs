@@ -10,7 +10,7 @@ use fathom_client::server_ctl::{
 };
 use fathom_client::tui::state::{ConversationItem, RoomKey, WorkbenchOptions, WorkbenchState};
 use fathom_protocol::{
-    ActorId, EventId, ExecutionMode, ExecutionStatus, RoomEvent, RoomEventKind, RoomId,
+    ActorId, EventId, ExecutionMode, ExecutionStatus, ModelApi, RoomEvent, RoomEventKind, RoomId,
 };
 use fathom_server::{ServerOptions, start_server};
 use tempfile::tempdir;
@@ -39,6 +39,7 @@ async fn bootstrap_local_server_creates_starter_fathom_agent_and_lobby() {
     let room = bootstrap_local_server_with_starter_agent(
         &client,
         &LocalModelBootstrap {
+            api: ModelApi::OpenResponses,
             base_url: "https://api.openai.com/v1/responses".to_string(),
             model: "gpt-4.1-mini".to_string(),
             api_key_env: Some("OPENAI_API_KEY".to_string()),

@@ -5,8 +5,8 @@ use fathom_protocol::{ActorId, CompactionTrigger, ExecutionId, ModelProfile, Roo
 use crate::store::checkpoints::PromptCheckpoint;
 use crate::util::truncate_utf8_head_tail;
 
+use super::model::ModelClient;
 use super::prompt::{TimelineEntry, TimelineEntryKind};
-use super::responses::OpenResponsesClient;
 use super::types::{ModelError, PromptItem};
 
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u32 = 32_768;
@@ -207,7 +207,7 @@ pub(crate) fn plan_compaction(
 }
 
 pub async fn summarize_compaction_plan(
-    responses: &OpenResponsesClient,
+    responses: &ModelClient,
     profile: &ModelProfile,
     actor_id: &ActorId,
     room_id: &RoomId,
@@ -347,7 +347,7 @@ fn partition_summarizable_chunks(lines: &[String], max_chunk_bytes: usize) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use fathom_protocol::{CompactionTrigger, ExecutionId, ModelProfile};
+    use fathom_protocol::{CompactionTrigger, ExecutionId, ModelApi, ModelProfile};
 
     use super::{
         CompactionBudget, DEFAULT_CONTEXT_WINDOW_TOKENS, estimate_tokens_from_bytes,
@@ -358,6 +358,7 @@ mod tests {
     fn test_profile(context_window: Option<u32>, max_tokens: Option<u32>) -> ModelProfile {
         ModelProfile {
             id: "test".to_string(),
+            api: ModelApi::OpenResponses,
             base_url: "http://example.invalid/v1/responses".to_string(),
             model: "test-model".to_string(),
             api_key_env: None,

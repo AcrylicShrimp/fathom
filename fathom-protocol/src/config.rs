@@ -31,9 +31,19 @@ impl ConfigGenerationStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelApi {
+    #[default]
+    OpenResponses,
+    Gemini,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelProfile {
     pub id: String,
+    #[serde(default)]
+    pub api: ModelApi,
     pub base_url: String,
     pub model: String,
     pub api_key_env: Option<String>,

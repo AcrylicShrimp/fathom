@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 
 use fathom_protocol::{
     Actor, ActorId, BootConfig, ConfigGeneration, ConfigGenerationStatus, ConfigPayload,
-    GlobalConfig, MemoryId, ModelProfile,
+    GlobalConfig, MemoryId, ModelApi, ModelProfile,
 };
 
 use crate::error::AppError;
@@ -35,6 +35,7 @@ pub fn default_genesis_payload(listen_addr: &str) -> ConfigPayload {
         DEFAULT_MODEL_PROFILE_ID.to_string(),
         ModelProfile {
             id: DEFAULT_MODEL_PROFILE_ID.to_string(),
+            api: ModelApi::OpenResponses,
             base_url: "http://127.0.0.1:8000/v1/responses".to_string(),
             model: "default-model".to_string(),
             api_key_env: None,
@@ -48,6 +49,7 @@ pub fn default_genesis_payload(listen_addr: &str) -> ConfigPayload {
         DEFAULT_ROUTER_MODEL_PROFILE_ID.to_string(),
         ModelProfile {
             id: DEFAULT_ROUTER_MODEL_PROFILE_ID.to_string(),
+            api: ModelApi::OpenResponses,
             base_url: "http://127.0.0.1:8000/v1/responses".to_string(),
             model: "default-model".to_string(),
             api_key_env: None,

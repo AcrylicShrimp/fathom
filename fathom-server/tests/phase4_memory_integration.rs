@@ -10,10 +10,11 @@ use axum::{Json, Router};
 use fathom_protocol::{
     ActorId, AppendMemoryInboxRequest, ArchiveMemoryInboxRequest, CommitConfigGenerationRequest,
     CreateActorRequest, CreateMemoryStoreRequest, CreateRoomRequest, CreateScheduleRequest,
-    CreateWorkspaceRequest, ExecutionStatus, MemoryId, MemoryReaders, ModelProfile, PolicyEffect,
-    PolicyRule, RoomEvent, RoomEventKind, RoomId, RoomVisibilityRule, SYSTEM_FRICTION_MEMORY_ID,
-    SYSTEM_ROOM_ID, ScheduleId, ScheduleRun, ScheduleRunOutcome, ScheduleSpecKind,
-    UpdateMemoryStoreRequest, UpsertManagedAgentInput, UpsertMemoryCuratedRequest,
+    CreateWorkspaceRequest, ExecutionStatus, MemoryId, MemoryReaders, ModelApi, ModelProfile,
+    PolicyEffect, PolicyRule, RoomEvent, RoomEventKind, RoomId, RoomVisibilityRule,
+    SYSTEM_FRICTION_MEMORY_ID, SYSTEM_ROOM_ID, ScheduleId, ScheduleRun, ScheduleRunOutcome,
+    ScheduleSpecKind, UpdateMemoryStoreRequest, UpsertManagedAgentInput,
+    UpsertMemoryCuratedRequest,
 };
 use fathom_server::{ControlPlane, ServerOptions, start_server};
 use serde_json::{Value, json};
@@ -239,6 +240,7 @@ fn register_mock_profiles(control: &ControlPlane, mock_url: &str, models: &[(&st
             (*profile_id).to_string(),
             ModelProfile {
                 id: (*profile_id).to_string(),
+                api: ModelApi::OpenResponses,
                 base_url: mock_url.to_string(),
                 model: (*model_name).to_string(),
                 api_key_env: None,

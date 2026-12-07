@@ -13,9 +13,9 @@ use fathom_protocol::{
     ActorId, AgentActivity, AgentActivityPhase, AppendRoomEventsRequest,
     CommitConfigGenerationRequest, CompactRoomRequest, CompactRoomResponse, CompactionTrigger,
     CreateActorRequest, CreateMemoryStoreRequest, CreateRoomRequest, CreateWorkspaceRequest,
-    ExecutionStatus, MemoryId, MemoryReaders, ModelProfile, RoomEvent, RoomEventKind, RoomId,
-    RoomStreamFrame, RoomVisibilityRule, SYSTEM_FRICTION_MEMORY_ID, UpsertManagedAgentInput,
-    UpsertMemoryCuratedRequest,
+    ExecutionStatus, MemoryId, MemoryReaders, ModelApi, ModelProfile, RoomEvent, RoomEventKind,
+    RoomId, RoomStreamFrame, RoomVisibilityRule, SYSTEM_FRICTION_MEMORY_ID,
+    UpsertManagedAgentInput, UpsertMemoryCuratedRequest,
 };
 use fathom_server::agent::prompt::PromptEpoch;
 use fathom_server::agent::types::PromptItem;
@@ -364,6 +364,7 @@ async fn configure_mock_models_optional_router(
             (*profile_id).to_string(),
             ModelProfile {
                 id: (*profile_id).to_string(),
+                api: ModelApi::OpenResponses,
                 base_url: mock_url.to_string(),
                 model: (*model_name).to_string(),
                 api_key_env: None,
@@ -379,6 +380,7 @@ async fn configure_mock_models_optional_router(
             "router-mock".to_string(),
             ModelProfile {
                 id: "router-mock".to_string(),
+                api: ModelApi::OpenResponses,
                 base_url: mock_url.to_string(),
                 model: router_model.to_string(),
                 api_key_env: None,
@@ -2090,6 +2092,7 @@ async fn compaction_soft_idle_hard_budget_overflow_and_graceful_degradation() {
         "small-compact".to_string(),
         ModelProfile {
             id: "small-compact".to_string(),
+            api: ModelApi::OpenResponses,
             base_url: mock_url.clone(),
             model: "mock-small".to_string(),
             api_key_env: None,
@@ -4233,6 +4236,663 @@ async fn room_sse_streams_live_agent_activity_and_initial_snapshot_without_persi
             RoomEventKind::MessagePosted { content, .. } if content == "read complete"
         )
     }));
+
+    server_task.abort();
+}
+
+#[derive(Clone)]
+struct MockGeminiServer {
+    inner: Arc<MockResponsesInner>,
+    notify: Arc<Notify>,
+}
+
+impl MockGeminiServer {
+    async fn start() -> (String, Self) {
+        let state = Self {
+            inner: Arc::new(MockResponsesInner {
+                queues: Mutex::new(BTreeMap::new()),
+                captured: Mutex::new(BTreeMap::new()),
+            }),
+            notify: Arc::new(Notify::new()),
+        };
+
+        let app = Router::new()
+            .route(
+                "/v1/publishers/google/models/{model_action}",
+                post(handle_mock_gemini),
+            )
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gemini");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        (format!("http://{addr}/v1/publishers/google"), state)
+    }
+
+    fn enqueue(&self, model: &str, steps: Vec<MockStep>) {
+        let mut guard = self.inner.queues.lock().expect("queues lock");
+        guard.entry(model.to_string()).or_default().extend(steps);
+    }
+
+    fn captured_for(&self, model: &str) -> Vec<Value> {
+        self.inner
+            .captured
+            .lock()
+            .expect("captured lock")
+            .get(model)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    async fn wait_for_captured(&self, model: &str, count: usize, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.captured_for(model).len() >= count {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "timed out waiting for {count} requests on gemini model `{model}`; got {}",
+                    self.captured_for(model).len()
+                );
+            }
+            let _ = tokio::time::timeout(
+                remaining.min(Duration::from_millis(50)),
+                self.notify.notified(),
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_mock_gemini(
+    axum::extract::Path(model_action): axum::extract::Path<String>,
+    State(server): State<MockGeminiServer>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let model = model_action
+        .split(':')
+        .next()
+        .unwrap_or("unknown")
+        .to_string();
+
+    {
+        let mut guard = server.inner.captured.lock().expect("captured lock");
+        guard.entry(model.clone()).or_default().push(body.clone());
+    }
+    server.notify.notify_waiters();
+
+    let mut step = {
+        let mut guard = server.inner.queues.lock().expect("queues lock");
+        let queue = guard.entry(model).or_default();
+        if queue.is_empty() {
+            MockStep::pass()
+        } else {
+            queue.remove(0)
+        }
+    };
+    if let Some(resolver) = step.dynamic.take() {
+        step = resolver(&body);
+    }
+
+    if !step.delay.is_zero() {
+        tokio::time::sleep(step.delay).await;
+    }
+
+    if let Some((status, err_body)) = step.http_error {
+        return (status, err_body).into_response();
+    }
+
+    let mut parts = Vec::new();
+    for (idx, call) in step.calls.iter().enumerate() {
+        let args: Value = serde_json::from_str(&call.args_json).unwrap_or_else(|_| json!({}));
+        let mut part = serde_json::Map::new();
+        part.insert(
+            "functionCall".to_string(),
+            json!({
+                "id": format!("gem_call_{idx}"),
+                "name": call.name,
+                "args": args,
+            }),
+        );
+        if idx == 0 {
+            part.insert("thoughtSignature".to_string(), json!("gem_sig_0"));
+        }
+        parts.push(Value::Object(part));
+    }
+    if let Some(text) = step.assistant_text {
+        parts.push(json!({ "text": text }));
+    }
+
+    let chunk1 = json!({
+        "usageMetadata": { "trafficType": "ON_DEMAND" }
+    });
+    let chunk2 = json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": parts,
+            },
+            "finishReason": "STOP",
+        }],
+        "usageMetadata": {
+            "promptTokenCount": step.usage.0,
+            "cachedContentTokenCount": step.usage.1,
+            "candidatesTokenCount": step.usage.2,
+            "thoughtsTokenCount": 5,
+            "totalTokenCount": step.usage.0 + step.usage.2 + 5,
+        }
+    });
+    let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+
+    ([(CONTENT_TYPE, "text/event-stream")], sse).into_response()
+}
+
+#[tokio::test]
+async fn gemini_api_multi_turn_tool_calls_router_and_compaction() {
+    let dir = tempdir().expect("tempdir");
+    let ws_root = dir.path().join("repo");
+    std::fs::create_dir_all(&ws_root).expect("create repo dir");
+    std::fs::write(ws_root.join("hello.txt"), "hello from gemini\n").expect("write hello.txt");
+
+    let (gem_url, mock) = MockGeminiServer::start().await;
+    mock.enqueue(
+        "gem-builder",
+        vec![
+            MockStep::pass(),
+            MockStep::tool(
+                "filesystem__read",
+                json!({ "path": "workspace://repo/hello.txt" }),
+            ),
+            MockStep::tool(
+                "room__post_message",
+                json!({ "content": "Read hello from gemini" }),
+            ),
+        ],
+    );
+    mock.enqueue("gem-reviewer", vec![MockStep::pass()]);
+    let router_step = MockStep::dynamic(|body| {
+        let user_text = body["contents"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|c| c["parts"][0]["text"].as_str())
+            .unwrap_or_default();
+        let last_line = user_text.lines().last().unwrap_or_default();
+        if last_line.contains("@builder") {
+            MockStep::text(r#"{"wake":["builder"]}"#)
+        } else {
+            MockStep::text(r#"{"wake":[]}"#)
+        }
+    });
+    mock.enqueue("gem-router", vec![router_step; 8]);
+
+    let started = start_server(ServerOptions::new(
+        dir.path().join("fathom.db"),
+        "127.0.0.1:0".parse().expect("addr"),
+    ))
+    .await
+    .expect("start server");
+    let control = started.control.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = started.run().await;
+    });
+
+    let admin = ActorId::new("admin");
+    let snap = control.snapshot();
+    let mut payload = snap.payload.clone();
+    for (id, model, effort) in [
+        ("gem-builder", "gem-builder", "high"),
+        ("gem-reviewer", "gem-reviewer", "high"),
+        ("gem-router", "gem-router", "minimal"),
+    ] {
+        payload.global.model_profiles.insert(
+            id.to_string(),
+            ModelProfile {
+                id: id.to_string(),
+                api: ModelApi::Gemini,
+                base_url: gem_url.clone(),
+                model: model.to_string(),
+                api_key_env: None,
+                temperature: Some(0.1),
+                max_tokens: Some(1024),
+                context_window: Some(1_048_576),
+                reasoning_effort: Some(effort.to_string()),
+            },
+        );
+    }
+    payload.global.router_model_profile_id = Some("gem-router".to_string());
+    control
+        .commit_config_generation(
+            &admin,
+            CommitConfigGenerationRequest {
+                parent_gen_id: snap.gen_id,
+                reason: "register gemini profiles".to_string(),
+                payload,
+            },
+        )
+        .expect("commit gemini profiles");
+
+    let alice = ActorId::new("alice");
+    let builder = ActorId::new("builder");
+    let reviewer = ActorId::new("reviewer");
+    control
+        .create_actor(
+            &admin,
+            CreateActorRequest {
+                parent_gen_id: control.snapshot().gen_id,
+                reason: "add alice".to_string(),
+                id: alice.clone(),
+                display_name: "Alice".to_string(),
+                profile: "Human".to_string(),
+                debounce_ms: 0,
+                disabled: false,
+                managed_agent: None,
+            },
+        )
+        .expect("alice");
+    control
+        .create_actor(
+            &admin,
+            CreateActorRequest {
+                parent_gen_id: control.snapshot().gen_id,
+                reason: "add builder".to_string(),
+                id: builder.clone(),
+                display_name: "Builder".to_string(),
+                profile: "Builder".to_string(),
+                debounce_ms: 0,
+                disabled: false,
+                managed_agent: Some(UpsertManagedAgentInput {
+                    soul: "Inspect workspace files carefully.".to_string(),
+                    model_profile_id: Some("gem-builder".to_string()),
+                    capability_domains: std::collections::BTreeSet::from(
+                        ["filesystem".to_string()],
+                    ),
+                }),
+            },
+        )
+        .expect("builder");
+    control
+        .create_actor(
+            &admin,
+            CreateActorRequest {
+                parent_gen_id: control.snapshot().gen_id,
+                reason: "add reviewer".to_string(),
+                id: reviewer.clone(),
+                display_name: "Reviewer".to_string(),
+                profile: "Reviewer".to_string(),
+                debounce_ms: 0,
+                disabled: false,
+                managed_agent: Some(UpsertManagedAgentInput {
+                    soul: "Review changes.".to_string(),
+                    model_profile_id: Some("gem-reviewer".to_string()),
+                    capability_domains: std::collections::BTreeSet::new(),
+                }),
+            },
+        )
+        .expect("reviewer");
+
+    let ws = control
+        .create_workspace(
+            &admin,
+            CreateWorkspaceRequest {
+                id: None,
+                project_id: None,
+                name: "repo".to_string(),
+                root_path: ws_root.display().to_string(),
+            },
+        )
+        .expect("workspace");
+    let room = control
+        .create_room(
+            &admin,
+            CreateRoomRequest {
+                id: Some(RoomId::new("room-gemini")),
+                title: "Gemini Offline Test".to_string(),
+            },
+        )
+        .expect("room");
+
+    control
+        .append_room_events(
+            &admin,
+            &room.id,
+            vec![
+                RoomEventKind::WorkspaceAttached {
+                    workspace_id: ws.id,
+                    alias: "repo".to_string(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: alice.clone(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: builder.clone(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: reviewer.clone(),
+                },
+            ],
+        )
+        .await
+        .expect("join room");
+
+    mock.wait_for_captured("gem-builder", 1, Duration::from_secs(3))
+        .await;
+    mock.wait_for_captured("gem-reviewer", 1, Duration::from_secs(3))
+        .await;
+
+    control
+        .append_room_events(
+            &alice,
+            &room.id,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-gem-1".into(),
+                content: "@builder please read workspace://repo/hello.txt".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("post user prompt");
+
+    wait_for_event(&control, &room.id, Duration::from_secs(5), |ev| {
+        matches!(
+            &ev.kind,
+            RoomEventKind::MessagePosted { content, .. } if content == "Read hello from gemini"
+        )
+    })
+    .await;
+
+    let router_reqs = mock.captured_for("gem-router");
+    assert!(!router_reqs.is_empty());
+    assert_eq!(
+        router_reqs[0]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "MINIMAL"
+    );
+    assert!(router_reqs[0].get("tools").is_none());
+
+    let builder_reqs = mock.captured_for("gem-builder");
+    assert_eq!(builder_reqs.len(), 3);
+    let follow_up_req = &builder_reqs[2];
+    assert!(follow_up_req.get("systemInstruction").is_some());
+    assert_eq!(
+        follow_up_req["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "HIGH"
+    );
+    assert!(follow_up_req["tools"][0]["functionDeclarations"].is_array());
+    assert!(
+        follow_up_req["tools"][0]["functionDeclarations"][0]
+            .get("parametersJsonSchema")
+            .is_some()
+    );
+
+    let contents = follow_up_req["contents"]
+        .as_array()
+        .expect("contents array");
+    let model_fc_turn = contents
+        .iter()
+        .find(|c| {
+            c["role"] == "model"
+                && c["parts"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().any(|x| x.get("functionCall").is_some()))
+        })
+        .expect("model functionCall turn");
+    assert_eq!(
+        model_fc_turn["parts"][0]["thoughtSignature"],
+        "skip_thought_signature_validator"
+    );
+
+    let fr_turn = contents
+        .iter()
+        .find(|c| {
+            c["role"] == "user"
+                && c["parts"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().any(|x| x.get("functionResponse").is_some()))
+        })
+        .expect("user functionResponse turn");
+    let fr_parts = fr_turn["parts"].as_array().expect("fr parts");
+    assert!(fr_parts.iter().all(|p| p.get("text").is_none()));
+    assert_eq!(fr_parts[0]["functionResponse"]["name"], "filesystem__read");
+
+    mock.enqueue(
+        "gem-builder",
+        vec![MockStep::text(
+            "### Goals & Decisions\n- Read hello.txt\n\n### Work Completed & Artifacts\n- Posted summary\n\n### Active Tasks & Handoffs\n- None\n\n### Open Questions & Key References\n- workspace://repo/hello.txt",
+        )],
+    );
+    control
+        .compact_room(
+            &admin,
+            &room.id,
+            CompactRoomRequest {
+                actor_ids: vec![builder.clone()],
+                focus: Some("preserve file check".to_string()),
+            },
+        )
+        .expect("trigger compact");
+
+    wait_for_event(&control, &room.id, Duration::from_secs(5), |ev| {
+        matches!(
+            &ev.kind,
+            RoomEventKind::AgentCompacted { agent_id, .. } if agent_id == &builder
+        )
+    })
+    .await;
+
+    server_task.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires X_GOOG_API_KEY in env and network access to Vertex AI Express"]
+async fn live_vertex_gemini_tool_turn_and_router() {
+    let key = std::env::var("X_GOOG_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .expect("X_GOOG_API_KEY must be set in environment");
+    assert!(!key.is_empty());
+
+    let dir = tempdir().expect("tempdir");
+    let ws_root = dir.path().join("repo");
+    std::fs::create_dir_all(&ws_root).expect("create repo dir");
+    std::fs::write(
+        ws_root.join("hello.txt"),
+        "VERTEX_GEMINI_VERIFIED_TOKEN_42\n",
+    )
+    .expect("write hello.txt");
+
+    let started = start_server(ServerOptions::new(
+        dir.path().join("fathom.db"),
+        "127.0.0.1:0".parse().expect("addr"),
+    ))
+    .await
+    .expect("start server");
+    let control = started.control.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = started.run().await;
+    });
+
+    let admin = ActorId::new("admin");
+    let snap = control.snapshot();
+    let mut payload = snap.payload.clone();
+    payload.global.model_profiles.insert(
+        "gemini-default".to_string(),
+        ModelProfile {
+            id: "gemini-default".to_string(),
+            api: ModelApi::Gemini,
+            base_url: "https://aiplatform.googleapis.com/v1/publishers/google".to_string(),
+            model: "gemini-4-hydrogen".to_string(),
+            api_key_env: Some("X_GOOG_API_KEY".to_string()),
+            temperature: Some(0.1),
+            max_tokens: Some(1024),
+            context_window: Some(1_048_576),
+            reasoning_effort: Some("low".to_string()),
+        },
+    );
+    payload.global.model_profiles.insert(
+        "gemini-router".to_string(),
+        ModelProfile {
+            id: "gemini-router".to_string(),
+            api: ModelApi::Gemini,
+            base_url: "https://aiplatform.googleapis.com/v1/publishers/google".to_string(),
+            model: "gemini-4-hydrogen".to_string(),
+            api_key_env: Some("X_GOOG_API_KEY".to_string()),
+            temperature: Some(0.0),
+            max_tokens: Some(256),
+            context_window: Some(1_048_576),
+            reasoning_effort: Some("low".to_string()),
+        },
+    );
+    payload.global.default_model_profile_id = "gemini-default".to_string();
+    payload.global.router_model_profile_id = Some("gemini-router".to_string());
+    control
+        .commit_config_generation(
+            &admin,
+            CommitConfigGenerationRequest {
+                parent_gen_id: snap.gen_id,
+                reason: "configure vertex gemini profiles".to_string(),
+                payload,
+            },
+        )
+        .expect("commit vertex gemini config");
+
+    let alice = ActorId::new("alice");
+    let builder = ActorId::new("builder");
+    control
+        .create_actor(
+            &admin,
+            CreateActorRequest {
+                parent_gen_id: control.snapshot().gen_id,
+                reason: "add alice".to_string(),
+                id: alice.clone(),
+                display_name: "Alice".to_string(),
+                profile: "Human".to_string(),
+                debounce_ms: 0,
+                disabled: false,
+                managed_agent: None,
+            },
+        )
+        .expect("alice");
+    control
+        .create_actor(
+            &admin,
+            CreateActorRequest {
+                parent_gen_id: control.snapshot().gen_id,
+                reason: "add builder".to_string(),
+                id: builder.clone(),
+                display_name: "Builder".to_string(),
+                profile: "Builder".to_string(),
+                debounce_ms: 0,
+                disabled: false,
+                managed_agent: Some(UpsertManagedAgentInput {
+                    soul: "You are Builder. Every turn must invoke tools (`room__post_message`, `room__pass`, or domain tools). On initial room join, call `room__pass`."
+                        .to_string(),
+                    model_profile_id: None,
+                    capability_domains: std::collections::BTreeSet::from(["filesystem".to_string()]),
+                }),
+            },
+        )
+        .expect("builder");
+
+    let ws = control
+        .create_workspace(
+            &admin,
+            CreateWorkspaceRequest {
+                id: None,
+                project_id: None,
+                name: "repo".to_string(),
+                root_path: ws_root.display().to_string(),
+            },
+        )
+        .expect("workspace");
+    let room = control
+        .create_room(
+            &admin,
+            CreateRoomRequest {
+                id: Some(RoomId::new("live-vertex-gemini")),
+                title: "Live Vertex Gemini Test".to_string(),
+            },
+        )
+        .expect("room");
+
+    control
+        .append_room_events(
+            &admin,
+            &room.id,
+            vec![
+                RoomEventKind::WorkspaceAttached {
+                    workspace_id: ws.id,
+                    alias: "repo".to_string(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: alice.clone(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: builder.clone(),
+                },
+            ],
+        )
+        .await
+        .expect("join room");
+
+    control
+        .append_room_events(
+            &alice,
+            &room.id,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-live-1".into(),
+                content: "@builder read workspace://repo/hello.txt via filesystem__read and post the exact token found inside via room__post_message."
+                    .to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("post live prompt");
+
+    let reply = wait_for_event(&control, &room.id, Duration::from_secs(90), |ev| {
+        ev.actor_id == builder
+            && matches!(
+                &ev.kind,
+                RoomEventKind::MessagePosted { content, .. }
+                    if content.contains("VERTEX_GEMINI_VERIFIED_TOKEN_42")
+            )
+    })
+    .await;
+    assert!(reply.seq >= 5);
+
+    let events = control
+        .list_room_events(&admin, &room.id, 0, 100)
+        .expect("list events");
+    assert!(events.iter().any(|ev| {
+        matches!(
+            &ev.kind,
+            RoomEventKind::ExecutionFinished {
+                status: ExecutionStatus::Succeeded,
+                ..
+            }
+        )
+    }));
+    assert!(!events.iter().any(|ev| {
+        matches!(
+            &ev.kind,
+            RoomEventKind::ExecutionFinished {
+                status: ExecutionStatus::Failed,
+                ..
+            }
+        )
+    }));
+    let friction = control
+        .list_memory_inbox(&admin, &MemoryId::new(SYSTEM_FRICTION_MEMORY_ID), false)
+        .expect("friction");
+    assert!(
+        friction.is_empty(),
+        "expected no system friction, got {friction:?}"
+    );
 
     server_task.abort();
 }

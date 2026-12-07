@@ -6,7 +6,7 @@ use fathom_protocol::{ActorId, ExecutionId, RoomEvent, RoomId, ScheduleRunOutcom
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::agent::responses::OpenResponsesClient;
+use crate::agent::model::ModelClient;
 use crate::capability_domain::CapabilityDomainRegistry;
 use crate::control::{ControlPlane, RuntimeSignal};
 use crate::error::AppError;
@@ -47,7 +47,7 @@ impl RoomRuntime {
         config: RoomRuntimeConfig,
     ) -> Result<RoomRuntimeHandle, AppError> {
         let registry = CapabilityDomainRegistry::build_default_registry(control.clone());
-        let responses = OpenResponsesClient::new().map_err(AppError::Internal)?;
+        let responses = ModelClient::new().map_err(AppError::Internal)?;
 
         let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<RuntimeSignal>();
         control.attach_runtime_sender(signal_tx);
@@ -199,7 +199,7 @@ fn ensure_room_kernel(
     kernels: &mut BTreeMap<RoomId, RoomKernelHandle>,
     control: &ControlPlane,
     registry: &CapabilityDomainRegistry,
-    responses: &OpenResponsesClient,
+    responses: &ModelClient,
     config: &RoomRuntimeConfig,
     room_id: &RoomId,
 ) -> Option<RoomKernelHandle> {

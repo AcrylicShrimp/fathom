@@ -9,8 +9,8 @@ use axum::routing::post;
 use axum::{Json, Router};
 use fathom_protocol::{
     ActorId, CommitConfigGenerationRequest, CreateActorRequest, CreateRoomRequest,
-    CreateWorkspaceRequest, ExecutionStatus, ModelProfile, RoomEvent, RoomEventKind, RoomId,
-    SearchRoomEventsResponse, UpsertManagedAgentInput, WorkspaceId,
+    CreateWorkspaceRequest, ExecutionStatus, ModelApi, ModelProfile, RoomEvent, RoomEventKind,
+    RoomId, SearchRoomEventsResponse, UpsertManagedAgentInput, WorkspaceId,
 };
 use fathom_server::{ControlPlane, ServerOptions, start_server};
 use serde_json::{Value, json};
@@ -248,6 +248,7 @@ fn register_profile(control: &ControlPlane, mock_url: &str, profile_id: &str, mo
         profile_id.to_string(),
         ModelProfile {
             id: profile_id.to_string(),
+            api: ModelApi::OpenResponses,
             base_url: mock_url.to_string(),
             model: model_name.to_string(),
             api_key_env: None,

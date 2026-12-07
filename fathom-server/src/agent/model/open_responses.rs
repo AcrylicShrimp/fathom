@@ -1,22 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use fathom_protocol::ModelProfile;
 use futures_util::StreamExt;
-use reqwest::header::RETRY_AFTER;
 use serde_json::{Map, Value, json};
 
-use crate::util::truncate_utf8_preview;
-
-use super::retry::RetryPolicy;
-use super::types::{
+use crate::agent::retry::RetryPolicy;
+use crate::agent::types::{
     ActionInvocation, ModelError, ModelInvocationOutcome, ModelUsageMetrics, PromptItem,
 };
+use crate::util::truncate_utf8_preview;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const HEADER_TIMEOUT: Duration = Duration::from_secs(120);
-const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-const ERROR_BODY_LOG_MAX_BYTES: usize = 512;
+use super::{
+    CHUNK_IDLE_TIMEOUT, ERROR_BODY_LOG_MAX_BYTES, HEADER_TIMEOUT, is_context_overflow_error,
+    parse_retry_after, resolve_api_key, should_retry_status, should_retry_transport,
+};
 
 #[derive(Debug, Clone)]
 struct PartialActionCall {
@@ -26,124 +23,106 @@ struct PartialActionCall {
     completed: bool,
 }
 
-#[derive(Clone)]
-pub struct OpenResponsesClient {
-    http: reqwest::Client,
-    retry_policy: RetryPolicy,
-}
+pub(super) async fn invoke(
+    http: &reqwest::Client,
+    retry_policy: &RetryPolicy,
+    profile: &ModelProfile,
+    prompt_items: &[PromptItem],
+    tools: &[Value],
+) -> Result<ModelInvocationOutcome, ModelError> {
+    let api_key = resolve_api_key(profile)?;
+    let endpoint = resolve_responses_url(&profile.base_url);
+    let body = build_request_body(profile, prompt_items, tools);
 
-impl OpenResponsesClient {
-    pub fn new() -> Result<Self, String> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .map_err(|error| format!("failed to construct reqwest client: {error}"))?;
-        Ok(Self {
-            http,
-            retry_policy: RetryPolicy::conservative(),
-        })
-    }
+    let mut attempts = 0usize;
+    let max_retries = retry_policy.max_retries();
+    let mut last_error: Option<ModelError> = None;
 
-    pub async fn invoke(
-        &self,
-        profile: &ModelProfile,
-        prompt_items: &[PromptItem],
-        tools: &[Value],
-    ) -> Result<ModelInvocationOutcome, ModelError> {
-        let api_key = resolve_api_key(profile)?;
-        let endpoint = resolve_responses_url(&profile.base_url);
-        let body = build_request_body(profile, prompt_items, tools);
-
-        let mut attempts = 0usize;
-        let max_retries = self.retry_policy.max_retries();
-        let mut last_error: Option<ModelError> = None;
-
-        while attempts <= max_retries {
-            let mut req = self.http.post(&endpoint).json(&body);
-            if let Some(key) = api_key.as_deref() {
-                req = req.bearer_auth(key);
-            }
-
-            let response_res = tokio::time::timeout(HEADER_TIMEOUT, req.send()).await;
-            match response_res {
-                Ok(Ok(response)) if response.status().is_success() => {
-                    match parse_sse_response(response).await {
-                        Ok(outcome) => return Ok(outcome),
-                        Err(err) if err.semantic || !err.retryable || attempts >= max_retries => {
-                            return Err(err);
-                        }
-                        Err(err) => {
-                            last_error = Some(err);
-                            let delay = self.retry_policy.compute_delay(attempts, None);
-                            tokio::time::sleep(delay).await;
-                            attempts += 1;
-                        }
-                    }
-                }
-                Ok(Ok(response)) => {
-                    let status = response.status();
-                    let retry_after = parse_retry_after(response.headers());
-                    let text = response.text().await.unwrap_or_default();
-                    let msg = format!(
-                        "OpenResponses request to `{endpoint}` failed: status={} body={}",
-                        status.as_u16(),
-                        truncate_utf8_preview(&text, ERROR_BODY_LOG_MAX_BYTES)
-                    );
-                    if is_context_overflow_error(Some(status.as_u16()), &text) {
-                        return Err(ModelError::context_overflow(msg));
-                    }
-                    let err = ModelError {
-                        message: msg,
-                        retryable: should_retry_status(status.as_u16()),
-                        semantic: false,
-                        context_overflow: false,
-                    };
-                    if err.retryable && attempts < max_retries {
-                        last_error = Some(err);
-                        let delay = self.retry_policy.compute_delay(attempts, retry_after);
-                        tokio::time::sleep(delay).await;
-                        attempts += 1;
-                        continue;
-                    }
-                    return Err(err);
-                }
-                Ok(Err(error)) => {
-                    let retryable = should_retry_transport(&error);
-                    let err = ModelError {
-                        message: format!("OpenResponses transport error: {error}"),
-                        retryable,
-                        semantic: false,
-                        context_overflow: false,
-                    };
-                    if retryable && attempts < max_retries {
-                        last_error = Some(err);
-                        let delay = self.retry_policy.compute_delay(attempts, None);
-                        tokio::time::sleep(delay).await;
-                        attempts += 1;
-                        continue;
-                    }
-                    return Err(err);
-                }
-                Err(_) => {
-                    let err = ModelError::retryable(format!(
-                        "OpenResponses request to `{endpoint}` timed out waiting for headers"
-                    ));
-                    if attempts < max_retries {
-                        last_error = Some(err);
-                        let delay = self.retry_policy.compute_delay(attempts, None);
-                        tokio::time::sleep(delay).await;
-                        attempts += 1;
-                        continue;
-                    }
-                    return Err(err);
-                }
-            }
+    while attempts <= max_retries {
+        let mut req = http.post(&endpoint).json(&body);
+        if let Some(key) = api_key.as_deref() {
+            req = req.bearer_auth(key);
         }
 
-        Err(last_error.unwrap_or_else(|| {
-            ModelError::non_retryable("OpenResponses request failed without an error payload")
-        }))
+        let response_res = tokio::time::timeout(HEADER_TIMEOUT, req.send()).await;
+        match response_res {
+            Ok(Ok(response)) if response.status().is_success() => {
+                match parse_sse_response(response).await {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(err) if err.semantic || !err.retryable || attempts >= max_retries => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        last_error = Some(err);
+                        let delay = retry_policy.compute_delay(attempts, None);
+                        tokio::time::sleep(delay).await;
+                        attempts += 1;
+                    }
+                }
+            }
+            Ok(Ok(response)) => {
+                let status = response.status();
+                let retry_after = parse_retry_after(response.headers());
+                let text = response.text().await.unwrap_or_default();
+                let msg = format!(
+                    "OpenResponses request to `{endpoint}` failed: status={} body={}",
+                    status.as_u16(),
+                    truncate_utf8_preview(&text, ERROR_BODY_LOG_MAX_BYTES)
+                );
+                if is_context_overflow_error(Some(status.as_u16()), &text) {
+                    return Err(ModelError::context_overflow(msg));
+                }
+                let err = ModelError {
+                    message: msg,
+                    retryable: should_retry_status(status.as_u16()),
+                    semantic: false,
+                    context_overflow: false,
+                };
+                if err.retryable && attempts < max_retries {
+                    last_error = Some(err);
+                    let delay = retry_policy.compute_delay(attempts, retry_after);
+                    tokio::time::sleep(delay).await;
+                    attempts += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+            Ok(Err(error)) => {
+                let retryable = should_retry_transport(&error);
+                let err = ModelError {
+                    message: format!("OpenResponses transport error: {error}"),
+                    retryable,
+                    semantic: false,
+                    context_overflow: false,
+                };
+                if retryable && attempts < max_retries {
+                    last_error = Some(err);
+                    let delay = retry_policy.compute_delay(attempts, None);
+                    tokio::time::sleep(delay).await;
+                    attempts += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(_) => {
+                let err = ModelError::retryable(format!(
+                    "OpenResponses request to `{endpoint}` timed out waiting for headers"
+                ));
+                if attempts < max_retries {
+                    last_error = Some(err);
+                    let delay = retry_policy.compute_delay(attempts, None);
+                    tokio::time::sleep(delay).await;
+                    attempts += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
     }
+
+    Err(last_error.unwrap_or_else(|| {
+        ModelError::non_retryable("OpenResponses request failed without an error payload")
+    }))
 }
 
 pub fn resolve_responses_url(base_url: &str) -> String {
@@ -155,28 +134,6 @@ pub fn resolve_responses_url(base_url: &str) -> String {
     } else {
         format!("{trimmed}/v1/responses")
     }
-}
-
-fn resolve_api_key(profile: &ModelProfile) -> Result<Option<String>, ModelError> {
-    let Some(env_name) = profile
-        .api_key_env
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(None);
-    };
-    let val = std::env::var(env_name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            ModelError::non_retryable(format!(
-                "model profile `{}` requires non-empty `{env_name}` environment variable",
-                profile.id
-            ))
-        })?;
-    Ok(Some(val))
 }
 
 fn build_request_body(
@@ -660,20 +617,6 @@ fn extract_usage_metrics(value: &Value) -> Option<ModelUsageMetrics> {
     })
 }
 
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?;
-    let seconds = raw.trim().parse::<u64>().ok()?;
-    Some(Duration::from_secs(seconds))
-}
-
-fn should_retry_status(status: u16) -> bool {
-    status == 408 || status == 409 || status == 429 || status >= 500
-}
-
-fn should_retry_transport(error: &reqwest::Error) -> bool {
-    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
-}
-
 pub(crate) fn extract_concise_stream_error(value: &Value) -> String {
     let event_type = value
         .get("type")
@@ -726,35 +669,13 @@ pub(crate) fn extract_concise_stream_error(value: &Value) -> String {
     truncate_utf8_preview(&parts.join(" "), ERROR_BODY_LOG_MAX_BYTES)
 }
 
-pub(crate) fn is_context_overflow_error(status: Option<u16>, body: &str) -> bool {
-    if let Some(code) = status
-        && !matches!(code, 400 | 413 | 422)
-    {
-        return false;
-    }
-    let lower = body.to_ascii_lowercase();
-    [
-        "context_length_exceeded",
-        "maximum context length",
-        "context window",
-        "too many tokens",
-        "prompt is too long",
-        "input is too long",
-        "exceeds the context",
-        "exceeds maximum input",
-        "context_length",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
 #[cfg(test)]
 mod tests {
-    use fathom_protocol::ModelProfile;
+    use fathom_protocol::{ModelApi, ModelProfile};
 
+    use super::super::is_context_overflow_error;
     use super::{
-        StreamAccumulator, build_request_body, extract_concise_stream_error,
-        is_context_overflow_error, resolve_responses_url,
+        StreamAccumulator, build_request_body, extract_concise_stream_error, resolve_responses_url,
     };
     use crate::agent::types::PromptItem;
 
@@ -778,6 +699,7 @@ mod tests {
     fn request_body_uses_profile_parameters_without_hardcoded_constants() {
         let profile = ModelProfile {
             id: "custom".to_string(),
+            api: ModelApi::OpenResponses,
             base_url: "http://example.invalid/v1/responses".to_string(),
             model: "test-model".to_string(),
             api_key_env: None,

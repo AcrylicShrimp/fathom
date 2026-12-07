@@ -11,7 +11,7 @@ use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use fathom_protocol::{
     ActorId, CommitConfigGenerationRequest, CreateActorRequest, CreateRoomRequest,
-    CreateScheduleRequest, MemoryId, ModelProfile, RoomEvent, RoomEventKind, RoomId,
+    CreateScheduleRequest, MemoryId, ModelApi, ModelProfile, RoomEvent, RoomEventKind, RoomId,
     SYSTEM_FRICTION_MEMORY_ID, ScheduleId, ScheduleRun, ScheduleRunOutcome, ScheduleSpecKind,
     UpdateScheduleRequest, UpsertManagedAgentInput,
 };
@@ -220,6 +220,7 @@ fn register_watch_model(control: &ControlPlane, mock_url: &str) {
         "watch-profile".to_string(),
         ModelProfile {
             id: "watch-profile".to_string(),
+            api: ModelApi::OpenResponses,
             base_url: mock_url.to_string(),
             model: "watch-model".to_string(),
             api_key_env: None,

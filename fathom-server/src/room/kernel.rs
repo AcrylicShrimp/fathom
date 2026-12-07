@@ -8,7 +8,7 @@ use fathom_protocol::{
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::agent::responses::OpenResponsesClient;
+use crate::agent::model::ModelClient;
 use crate::capability_domain::CapabilityDomainRegistry;
 use crate::config::ConfigSnapshot;
 use crate::control::ControlPlane;
@@ -68,7 +68,7 @@ pub(super) fn spawn_room_kernel(
     initial_participants: Vec<(ActorId, u64)>,
     control: ControlPlane,
     registry: CapabilityDomainRegistry,
-    responses: OpenResponsesClient,
+    responses: ModelClient,
     config: RoomRuntimeConfig,
 ) -> RoomKernelHandle {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -93,7 +93,7 @@ struct RoomKernel {
     room_id: RoomId,
     control: ControlPlane,
     registry: CapabilityDomainRegistry,
-    responses: OpenResponsesClient,
+    responses: ModelClient,
     config: RoomRuntimeConfig,
     self_tx: mpsc::UnboundedSender<KernelCommand>,
     participants: Vec<(ActorId, u64)>,
@@ -110,7 +110,7 @@ impl RoomKernel {
         mut initial_participants: Vec<(ActorId, u64)>,
         control: ControlPlane,
         registry: CapabilityDomainRegistry,
-        responses: OpenResponsesClient,
+        responses: ModelClient,
         config: RoomRuntimeConfig,
         self_tx: mpsc::UnboundedSender<KernelCommand>,
     ) -> Self {

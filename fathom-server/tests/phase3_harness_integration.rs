@@ -9,7 +9,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use fathom_protocol::{
     ActorId, CommitConfigGenerationRequest, CompactionTrigger, CreateActorRequest,
-    CreateRoomRequest, CreateWorkspaceRequest, ExecutionStatus, MemoryId, ModelProfile,
+    CreateRoomRequest, CreateWorkspaceRequest, ExecutionStatus, MemoryId, ModelApi, ModelProfile,
     PolicyEffect, PolicyRule, RoomEvent, RoomEventKind, RoomId, SYSTEM_FRICTION_MEMORY_ID,
     SYSTEM_ROOM_ID, ScheduleId, ScheduleRun, ScheduleRunOutcome, UpsertManagedAgentInput,
 };
@@ -248,6 +248,7 @@ fn register_mock_profiles(control: &ControlPlane, mock_url: &str, models: &[(&st
             (*profile_id).to_string(),
             ModelProfile {
                 id: (*profile_id).to_string(),
+                api: ModelApi::OpenResponses,
                 base_url: mock_url.to_string(),
                 model: (*model_name).to_string(),
                 api_key_env: None,

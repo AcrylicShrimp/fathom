@@ -17,7 +17,8 @@ pub use actor::{
 pub use config::{
     ApplyConfigRequest, BootConfig, CommitConfigGenerationRequest, CommitConfigGenerationResponse,
     ConfigGeneration, ConfigGenerationStatus, ConfigPayload, ExportConfigResponse, GlobalConfig,
-    ListConfigGenerationsResponse, ModelProfile, PolicyEffect, PolicyRule, RollbackConfigRequest,
+    ListConfigGenerationsResponse, ModelApi, ModelProfile, PolicyEffect, PolicyRule,
+    RollbackConfigRequest,
 };
 pub use error::ApiErrorResponse;
 pub use execution::{
@@ -57,7 +58,7 @@ mod tests {
 
     use super::{
         Actor, ActorId, BootConfig, CompactionTrigger, ConfigPayload, EventId, GlobalConfig,
-        ManagedAgent, MemoryReaders, MemoryStore, MessageId, ModelProfile, RoomEvent,
+        ManagedAgent, MemoryReaders, MemoryStore, MessageId, ModelApi, ModelProfile, RoomEvent,
         RoomEventKind, RoomId, RoomVisibilityRule, WorkspaceId, format_workspace_uri,
         normalize_workspace_alias, parse_workspace_uri,
     };
@@ -135,6 +136,7 @@ mod tests {
                     "local".to_string(),
                     ModelProfile {
                         id: "local".to_string(),
+                        api: ModelApi::OpenResponses,
                         base_url: "http://127.0.0.1:8000/v1/responses".to_string(),
                         model: "Inkling-2-Mini-Unbound-oQ4e".to_string(),
                         api_key_env: Some("OMLX_API_KEY".to_string()),

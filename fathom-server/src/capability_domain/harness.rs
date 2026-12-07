@@ -8,7 +8,7 @@ use fathom_capability_domain::{
 use fathom_protocol::{
     ActorId, CommitConfigGenerationRequest, CompactRoomRequest, ConfigGeneration,
     CreateActorRequest, CreateRoomRequest, CreateScheduleRequest, CreateWorkspaceRequest,
-    DeleteManagedAgentRequest, ExecutionId, ModelProfile, PolicyEffect, PolicyRule,
+    DeleteManagedAgentRequest, ExecutionId, ModelApi, ModelProfile, PolicyEffect, PolicyRule,
     RollbackConfigRequest, Room, RoomEventKind, RoomId, Schedule, ScheduleId, ScheduleSpecKind,
     UpdateActorRequest, UpdateScheduleRequest, UpsertManagedAgentInput, UpsertManagedAgentRequest,
     WorkspaceId,
@@ -323,7 +323,10 @@ impl CapabilityDomain for HarnessDomain {
                             "type": "object",
                             "properties": {
                                 "soul": { "type": "string" },
-                                "model_profile_id": { "type": ["string", "null"] },
+                                "model_profile_id": {
+                                    "type": ["string", "null"],
+                                    "description": "Optional model profile ID from global.model_profiles (inspect available profiles via harness__get_config); omit or null to use global.default_model_profile_id."
+                                },
                                 "capability_domains": {
                                     "type": "array",
                                     "items": { "type": "string" }
@@ -365,7 +368,10 @@ impl CapabilityDomain for HarnessDomain {
                     "properties": {
                         "actor_id": { "type": "string" },
                         "soul": { "type": "string" },
-                        "model_profile_id": { "type": ["string", "null"] },
+                        "model_profile_id": {
+                            "type": ["string", "null"],
+                            "description": "Optional model profile ID from global.model_profiles (inspect available profiles via harness__get_config); omit or null to use global.default_model_profile_id."
+                        },
                         "capability_domains": {
                             "type": "array",
                             "items": { "type": "string" }
@@ -395,7 +401,7 @@ impl CapabilityDomain for HarnessDomain {
             CapabilityActionDefinition {
                 key: HARNESS_GET_CONFIG_KEY,
                 action_name: "get_config",
-                description: "Inspect a specific config generation (by gen_id) or the active config generation with recent generation history.",
+                description: "Inspect a specific config generation (by gen_id) or the active config generation, including global.model_profiles (IDs, models, reasoning_effort), default/router profile IDs, actors, and recent generation history.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -423,6 +429,7 @@ impl CapabilityDomain for HarnessDomain {
                                 "type": "object",
                                 "properties": {
                                     "id": { "type": "string" },
+                                    "api": { "type": "string", "enum": ["open_responses", "gemini"] },
                                     "base_url": { "type": "string" },
                                     "model": { "type": "string" },
                                     "api_key_env": { "type": ["string", "null"] },
@@ -748,6 +755,8 @@ struct GetConfigArgs {
 #[serde(deny_unknown_fields)]
 struct ModelProfileArg {
     id: String,
+    #[serde(default)]
+    api: ModelApi,
     base_url: String,
     model: String,
     #[serde(default)]
@@ -1473,6 +1482,7 @@ impl HarnessDomain {
                 id.clone(),
                 ModelProfile {
                     id,
+                    api: profile.api,
                     base_url: profile.base_url.trim().to_string(),
                     model: profile.model.trim().to_string(),
                     api_key_env: profile

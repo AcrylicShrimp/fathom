@@ -17,7 +17,9 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
 
-use crate::api::{FathomClient, probe_openresponses_model};
+use fathom_protocol::ModelApi;
+
+use crate::api::{FathomClient, probe_model};
 use crate::registry::{
     RemoteServerProfile, ServerOrigin, ServerTarget, next_available_local_port,
     next_available_local_server_id, server_db_path, server_env_path, upsert_dotenv_var,
@@ -47,17 +49,42 @@ pub enum WizardScreen {
 pub enum ModelPreset {
     LocalOmlx,
     OpenAi,
+    VertexGemini,
+    GeminiAiStudio,
     Custom,
 }
 
 impl ModelPreset {
-    const ALL: [Self; 3] = [Self::LocalOmlx, Self::OpenAi, Self::Custom];
+    const ALL: [Self; 5] = [
+        Self::LocalOmlx,
+        Self::OpenAi,
+        Self::VertexGemini,
+        Self::GeminiAiStudio,
+        Self::Custom,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::LocalOmlx => "Local oMLX / vLLM",
             Self::OpenAi => "OpenAI",
+            Self::VertexGemini => "Vertex AI (Gemini)",
+            Self::GeminiAiStudio => "Google AI Studio (Gemini)",
             Self::Custom => "Custom OpenResponses",
+        }
+    }
+
+    fn api(self) -> ModelApi {
+        match self {
+            Self::VertexGemini | Self::GeminiAiStudio => ModelApi::Gemini,
+            Self::LocalOmlx | Self::OpenAi | Self::Custom => ModelApi::OpenResponses,
+        }
+    }
+
+    fn default_context_window(self) -> u32 {
+        match self {
+            Self::VertexGemini | Self::GeminiAiStudio => 1_048_576,
+            Self::OpenAi => 128_000,
+            Self::LocalOmlx | Self::Custom => 32_768,
         }
     }
 
@@ -72,6 +99,16 @@ impl ModelPreset {
                 "https://api.openai.com/v1/responses",
                 "gpt-4.1-mini",
                 "OPENAI_API_KEY",
+            ),
+            Self::VertexGemini => (
+                "https://aiplatform.googleapis.com/v1/publishers/google",
+                "gemini-4-hydrogen",
+                "X_GOOG_API_KEY",
+            ),
+            Self::GeminiAiStudio => (
+                "https://generativelanguage.googleapis.com/v1beta",
+                "gemini-2.5-flash",
+                "GEMINI_API_KEY",
             ),
             Self::Custom => ("http://127.0.0.1:8000/v1/responses", "", ""),
         }
@@ -382,8 +419,9 @@ pub async fn execute_local_wizard_submit(
         None
     };
 
+    let api = state.preset.api();
     if verify_model {
-        probe_openresponses_model(&base_url, &model, effective_key.as_deref()).await?;
+        probe_model(api, &base_url, &model, effective_key.as_deref()).await?;
     }
 
     if !api_key_val_trimmed.is_empty() {
@@ -401,10 +439,11 @@ pub async fn execute_local_wizard_submit(
     let server_url = format!("http://{}", rec.listen_addr);
     let client = FathomClient::new(&server_url, rec.admin_token.clone());
     let model_cfg = LocalModelBootstrap {
+        api,
         base_url,
         model,
         api_key_env,
-        context_window: Some(32_768),
+        context_window: Some(state.preset.default_context_window()),
         reasoning_effort: Some("high".to_string()),
     };
     let _room = bootstrap_local_server_with_starter_agent(&client, &model_cfg).await?;
@@ -712,7 +751,9 @@ fn draw_local_model_form(frame: &mut Frame<'_>, area: Rect, state: &WizardState)
         && std::env::var(env_name)
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
-    let env_suffix = if env_detected {
+    let env_suffix = if env_name.is_empty() && state.preset.api() == ModelApi::Gemini {
+        " (empty = GCP ADC / gcloud)"
+    } else if env_detected {
         " (detected in env)"
     } else {
         ""
@@ -1065,6 +1106,19 @@ mod tests {
         let _ = handle_wizard_key(&mut state, press(KeyCode::Right));
         assert_eq!(state.preset, ModelPreset::OpenAi);
         assert_eq!(state.model.as_str(), "gpt-4.1-mini");
+
+        let _ = handle_wizard_key(&mut state, press(KeyCode::Right));
+        assert_eq!(state.preset, ModelPreset::VertexGemini);
+        assert_eq!(state.preset.api(), fathom_protocol::ModelApi::Gemini);
+        assert_eq!(state.model.as_str(), "gemini-4-hydrogen");
+
+        let _ = handle_wizard_key(&mut state, press(KeyCode::Right));
+        assert_eq!(state.preset, ModelPreset::GeminiAiStudio);
+        assert_eq!(state.preset.api(), fathom_protocol::ModelApi::Gemini);
+        assert_eq!(state.model.as_str(), "gemini-2.5-flash");
+
+        let _ = handle_wizard_key(&mut state, press(KeyCode::Left));
+        assert_eq!(state.preset, ModelPreset::VertexGemini);
 
         // Esc returns to Step 1/2 preserving entered server values.
         let _ = handle_wizard_key(&mut state, press(KeyCode::Esc));

@@ -29,9 +29,16 @@ for arg in "$@"; do
 Usage: $(basename "$0") [--reset | --stop]
 
 Environment overrides:
-  PLAYGROUND_DIR  Playground base directory (default: /tmp/fathom-playground)
-  ADDR            Server listen socket addr (default: 127.0.0.1:7700)
-  ROOM_ID         Initial room id (default: kickoff)
+  PLAYGROUND_DIR         Playground base directory (default: /tmp/fathom-playground)
+  ADDR                   Server listen socket addr (default: 127.0.0.1:7700)
+  ROOM_ID                Initial room id (default: kickoff)
+  MODEL_API              Model wire protocol: open_responses or gemini (default: open_responses)
+  MODEL_BASE_URL         Model API base URL
+  MODEL_NAME             Primary model identifier
+  MODEL_API_KEY_ENV      Env var name holding API key (empty for GCP ADC when gemini)
+  MODEL_CONTEXT_WINDOW   Override model context_window (default: 1048576 for gemini, 32768 otherwise)
+  ROUTER_MODEL_NAME      Optional separate model for attention router (default: MODEL_NAME)
+  ROUTER_REASONING_EFFORT Override router reasoning effort (default: low)
 EOF
             exit 0
             ;;
@@ -198,9 +205,13 @@ PLAYGROUND_BASE_URL="${BASE_URL}" \
 PLAYGROUND_TOKEN="${TOKEN}" \
 PLAYGROUND_DIR="${PLAYGROUND_DIR}" \
 PLAYGROUND_ROOM_ID="${ROOM_ID}" \
+MODEL_API="${MODEL_API:-open_responses}" \
 MODEL_BASE_URL="${MODEL_BASE_URL:-http://127.0.0.1:8000/v1/responses}" \
 MODEL_NAME="${MODEL_NAME:-Inkling-2-Mini-Unbound-oQ4e}" \
 MODEL_API_KEY_ENV="${MODEL_API_KEY_ENV:-OMLX_API_KEY}" \
+MODEL_CONTEXT_WINDOW="${MODEL_CONTEXT_WINDOW:-}" \
+ROUTER_MODEL_NAME="${ROUTER_MODEL_NAME:-}" \
+ROUTER_REASONING_EFFORT="${ROUTER_REASONING_EFFORT:-}" \
 python3 - <<'PY'
 import json
 import os
@@ -234,33 +245,45 @@ def api(method, path, body=None):
 exported = api("GET", "/v1/config/export")
 gen_id = exported["generation"]["gen_id"]
 cfg_payload = exported["generation"]["payload"]
+model_api = os.environ.get("MODEL_API", "open_responses").strip() or "open_responses"
 model_base_url = os.environ["MODEL_BASE_URL"]
 model_name = os.environ["MODEL_NAME"]
 model_api_key_env = os.environ.get("MODEL_API_KEY_ENV", "").strip() or None
+default_ctx = 1048576 if model_api == "gemini" else 32768
+ctx_raw = os.environ.get("MODEL_CONTEXT_WINDOW", "").strip()
+model_ctx = int(ctx_raw) if ctx_raw else default_ctx
+router_model_name = os.environ.get("ROUTER_MODEL_NAME", "").strip() or model_name
+router_effort = os.environ.get("ROUTER_REASONING_EFFORT", "").strip() or "low"
 cfg_payload["global"]["default_model_profile_id"] = "default"
 cfg_payload["global"]["router_model_profile_id"] = "router"
-cfg_payload["global"]["model_profiles"] = {
-    "default": {
-        "id": "default",
+
+def make_profile(pid, model, temp, max_tokens, effort):
+    return {
+        "id": pid,
+        "api": model_api,
         "base_url": model_base_url,
-        "model": model_name,
+        "model": model,
         "api_key_env": model_api_key_env,
-        "temperature": 0.2,
-        "max_tokens": None,
-        "context_window": 32768,
-        "reasoning_effort": "high",
-    },
-    "router": {
-        "id": "router",
-        "base_url": model_base_url,
-        "model": model_name,
-        "api_key_env": model_api_key_env,
-        "temperature": 0.0,
-        "max_tokens": 512,
-        "context_window": 32768,
-        "reasoning_effort": "low",
-    },
+        "temperature": temp,
+        "max_tokens": max_tokens,
+        "context_window": model_ctx,
+        "reasoning_effort": effort,
+    }
+
+profiles = {
+    "default": make_profile("default", model_name, 0.2, None, "high"),
+    "router": make_profile("router", router_model_name, 0.0, 512, router_effort),
 }
+if model_api == "gemini":
+    med_id, low_id = (
+        ("hydrogen-medium", "hydrogen-low")
+        if model_name.strip() == "gemini-4-hydrogen"
+        else ("medium", "low")
+    )
+    profiles[med_id] = make_profile(med_id, model_name, 0.2, None, "medium")
+    profiles[low_id] = make_profile(low_id, model_name, 0.2, None, "low")
+
+cfg_payload["global"]["model_profiles"] = profiles
 committed = api("POST", "/v1/config/generations", {
     "parent_gen_id": gen_id,
     "reason": "configure playground model profiles",

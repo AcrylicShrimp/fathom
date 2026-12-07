@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use fathom_protocol::{ActorId, ModelProfile, RoomEvent, RoomEventKind, RoomId};
 use serde::Deserialize;
 
-use crate::agent::responses::OpenResponsesClient;
+use crate::agent::model::ModelClient;
 use crate::agent::types::PromptItem;
 use crate::control::ControlPlane;
 use crate::util::truncate_utf8_preview;
@@ -22,7 +22,7 @@ struct RouterDecision {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn route_message_wake(
     control: ControlPlane,
-    responses: OpenResponsesClient,
+    responses: ModelClient,
     room_id: RoomId,
     router_profile: ModelProfile,
     sender_id: ActorId,

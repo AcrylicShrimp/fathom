@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -6,8 +8,8 @@ use fathom_protocol::{
     CommitConfigGenerationRequest, CommitConfigGenerationResponse, CompactRoomRequest,
     CompactRoomResponse, CreateRoomRequest, Execution, ExecutionId, ExecutionPayloadSlice,
     ExportConfigResponse, HealthResponse, ListActorsResponse, ListExecutionsResponse,
-    ListRoomEventsResponse, ListRoomsResponse, MeResponse, Room, RoomEvent, RoomEventKind, RoomId,
-    RoomStreamFrame, SearchRoomEventsResponse,
+    ListRoomEventsResponse, ListRoomsResponse, MeResponse, ModelApi, Room, RoomEvent,
+    RoomEventKind, RoomId, RoomStreamFrame, SearchRoomEventsResponse,
 };
 use futures_util::StreamExt;
 use serde_json::json;
@@ -333,15 +335,12 @@ pub async fn wait_for_server(server_url: &str, timeout: Duration) -> Result<Heal
     }
 }
 
-pub async fn probe_openresponses_model(
+pub async fn probe_model(
+    api: ModelApi,
     base_url: &str,
     model: &str,
     api_key: Option<&str>,
 ) -> Result<()> {
-    let endpoint = resolve_responses_url(base_url);
-    if endpoint.is_empty() {
-        return Err(anyhow!("base URL must not be empty"));
-    }
     if model.trim().is_empty() {
         return Err(anyhow!("model name must not be empty"));
     }
@@ -350,15 +349,43 @@ pub async fn probe_openresponses_model(
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
         .build()?;
-    let mut req = client.post(&endpoint).json(&json!({
-        "model": model.trim(),
-        "input": "ping",
-        "max_output_tokens": 16,
-        "stream": false,
-    }));
-    if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.bearer_auth(key);
-    }
+    let cleaned_key = api_key.map(str::trim).filter(|s| !s.is_empty());
+
+    let (endpoint, req) = match api {
+        ModelApi::OpenResponses => {
+            let endpoint = resolve_responses_url(base_url);
+            if endpoint.is_empty() {
+                return Err(anyhow!("base URL must not be empty"));
+            }
+            let mut req = client.post(&endpoint).json(&json!({
+                "model": model.trim(),
+                "input": "ping",
+                "max_output_tokens": 16,
+                "stream": false,
+            }));
+            if let Some(key) = cleaned_key {
+                req = req.bearer_auth(key);
+            }
+            (endpoint, req)
+        }
+        ModelApi::Gemini => {
+            let endpoint = resolve_gemini_generate_url(base_url, model);
+            if endpoint.is_empty() {
+                return Err(anyhow!("base URL must not be empty"));
+            }
+            let mut req = client.post(&endpoint).json(&json!({
+                "contents": [{ "role": "user", "parts": [{ "text": "ping" }] }],
+                "generationConfig": { "maxOutputTokens": 32 },
+            }));
+            if let Some(key) = cleaned_key {
+                req = req.header("x-goog-api-key", key);
+            } else if !is_loopback_http(&endpoint) {
+                let token = fetch_gcp_probe_token(&client).await?;
+                req = req.bearer_auth(token);
+            }
+            (endpoint, req)
+        }
+    };
 
     let resp = req
         .send()
@@ -371,6 +398,128 @@ pub async fn probe_openresponses_model(
         return Err(anyhow!("model check failed ({status}): {preview}"));
     }
     Ok(())
+}
+
+async fn fetch_gcp_probe_token(client: &reqwest::Client) -> Result<String> {
+    let adc_path = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS")
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| {
+                    PathBuf::from(home).join(".config/gcloud/application_default_credentials.json")
+                })
+                .filter(|p| p.exists())
+        });
+    if let Some(path) = adc_path
+        && let Ok(raw) = std::fs::read_to_string(path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && val.get("type").and_then(serde_json::Value::as_str) == Some("authorized_user")
+        && let (Some(cid), Some(csec), Some(rtok)) = (
+            val.get("client_id").and_then(serde_json::Value::as_str),
+            val.get("client_secret").and_then(serde_json::Value::as_str),
+            val.get("refresh_token").and_then(serde_json::Value::as_str),
+        )
+        && let Ok(resp) = client
+            .post("https://oauth2.googleapis.com/token")
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(format!(
+                "client_id={}&client_secret={}&refresh_token={}&grant_type=refresh_token",
+                encode_query_component(cid),
+                encode_query_component(csec),
+                encode_query_component(rtok),
+            ))
+            .send()
+            .await
+        && resp.status().is_success()
+        && let Ok(body) = resp.json::<serde_json::Value>().await
+        && let Some(token) = body
+            .get("access_token")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Ok(token.to_string());
+    }
+
+    for args in [
+        ["auth", "application-default", "print-access-token"].as_slice(),
+        ["auth", "print-access-token"].as_slice(),
+    ] {
+        if let Ok(out) = Command::new("gcloud").args(args).output()
+            && out.status.success()
+        {
+            let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !token.is_empty() {
+                return Ok(token);
+            }
+        }
+    }
+
+    Err(anyhow!(
+        "no Gemini API key or GCP ADC token found (set API Key Env or run `gcloud auth application-default login`)"
+    ))
+}
+
+pub fn resolve_gemini_generate_url(base_url: &str, model: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let model_id = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+    if trimmed.is_empty() || model_id.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains(":generateContent") {
+        return trimmed.to_string();
+    }
+    let path_only = trimmed.split('?').next().unwrap_or(trimmed);
+    if let Some(prefix) = path_only.strip_suffix(":streamGenerateContent") {
+        return format!("{prefix}:generateContent");
+    }
+    if trimmed.ends_with("/models") {
+        return format!("{trimmed}/{model_id}:generateContent");
+    }
+    if trimmed.ends_with("/publishers/google")
+        || trimmed.ends_with("/v1")
+        || trimmed.ends_with("/v1beta")
+        || trimmed.ends_with("/v1beta1")
+    {
+        return format!("{trimmed}/models/{model_id}:generateContent");
+    }
+    if is_bare_vertex_host(trimmed) {
+        return format!("{trimmed}/v1/publishers/google/models/{model_id}:generateContent");
+    }
+    format!("{trimmed}/v1beta/models/{model_id}:generateContent")
+}
+
+fn is_bare_vertex_host(url: &str) -> bool {
+    let Some(after_scheme) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host_port = after_scheme.split('/').next().unwrap_or_default();
+    let host = host_port.split(':').next().unwrap_or_default();
+    !after_scheme.contains('/')
+        && (host.eq_ignore_ascii_case("aiplatform.googleapis.com")
+            || host
+                .to_ascii_lowercase()
+                .ends_with("-aiplatform.googleapis.com"))
+}
+
+fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let host = bracketed.split(']').next().unwrap_or_default();
+        return host == "::1";
+    }
+    let host = authority.split(':').next().unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
 }
 
 pub fn resolve_responses_url(base_url: &str) -> String {
@@ -451,7 +600,7 @@ impl SseFrameParser {
 
 #[cfg(test)]
 mod tests {
-    use super::{SseFrameParser, resolve_responses_url};
+    use super::{SseFrameParser, resolve_gemini_generate_url, resolve_responses_url};
     use fathom_protocol::{
         ActorId, AgentActivity, AgentActivityPhase, EventId, RoomEvent, RoomEventKind, RoomId,
         RoomStreamFrame,
@@ -508,6 +657,38 @@ mod tests {
         assert_eq!(
             resolve_responses_url("http://host/v1/responses"),
             "http://host/v1/responses"
+        );
+    }
+
+    #[test]
+    fn resolves_gemini_urls() {
+        assert_eq!(
+            resolve_gemini_generate_url(
+                "https://aiplatform.googleapis.com/v1/publishers/google",
+                "gemini-3-flash-preview",
+            ),
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3-flash-preview:generateContent"
+        );
+        assert_eq!(
+            resolve_gemini_generate_url(
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google",
+                "gemini-2.5-flash",
+            ),
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"
+        );
+        assert_eq!(
+            resolve_gemini_generate_url(
+                "https://generativelanguage.googleapis.com/v1beta",
+                "gemini-2.5-flash",
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+        assert_eq!(
+            resolve_gemini_generate_url(
+                "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3-flash-preview:generateContent",
+                "gemini-3-flash-preview",
+            ),
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3-flash-preview:generateContent"
         );
     }
 }
