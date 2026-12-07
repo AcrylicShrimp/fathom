@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use fathom_protocol::{ActorId, ModelProfile, RoomEvent, RoomEventKind, RoomId};
+use fathom_protocol::{ActorId, ModelProfile, ModelProvider, RoomEvent, RoomEventKind, RoomId};
 use serde::Deserialize;
 
 use crate::agent::model::ModelClient;
@@ -24,6 +24,7 @@ pub(super) async fn route_message_wake(
     control: ControlPlane,
     responses: ModelClient,
     room_id: RoomId,
+    router_provider: ModelProvider,
     router_profile: ModelProfile,
     sender_id: ActorId,
     trigger_seq: u64,
@@ -88,7 +89,10 @@ pub(super) async fn route_message_wake(
         },
     ];
 
-    let outcome = match responses.invoke(&router_profile, &items, &[]).await {
+    let outcome = match responses
+        .invoke(&router_provider, &router_profile, &items, &[])
+        .await
+    {
         Ok(outcome) => outcome,
         Err(err) => {
             let detail = format!("router model invocation failed: {}", err.message);

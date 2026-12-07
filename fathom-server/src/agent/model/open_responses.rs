@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use fathom_protocol::ModelProfile;
+use fathom_protocol::{ModelProfile, ModelProvider};
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 
@@ -26,12 +26,21 @@ struct PartialActionCall {
 pub(super) async fn invoke(
     http: &reqwest::Client,
     retry_policy: &RetryPolicy,
+    provider: &ModelProvider,
     profile: &ModelProfile,
     prompt_items: &[PromptItem],
     tools: &[Value],
 ) -> Result<ModelInvocationOutcome, ModelError> {
-    let api_key = resolve_api_key(profile)?;
-    let endpoint = resolve_responses_url(&profile.base_url);
+    let api_key = resolve_api_key(provider)?;
+    let endpoint = provider
+        .api
+        .resolve_invoke_url(&provider.base_url, &profile.model);
+    if endpoint.is_empty() {
+        return Err(ModelError::non_retryable(format!(
+            "model provider `{}` has empty base_url",
+            provider.id
+        )));
+    }
     let body = build_request_body(profile, prompt_items, tools);
 
     let mut attempts = 0usize;
@@ -123,17 +132,6 @@ pub(super) async fn invoke(
     Err(last_error.unwrap_or_else(|| {
         ModelError::non_retryable("OpenResponses request failed without an error payload")
     }))
-}
-
-pub fn resolve_responses_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.ends_with("/responses") {
-        trimmed.to_string()
-    } else if trimmed.ends_with("/v1") {
-        format!("{trimmed}/responses")
-    } else {
-        format!("{trimmed}/v1/responses")
-    }
 }
 
 fn build_request_body(
@@ -671,38 +669,18 @@ pub(crate) fn extract_concise_stream_error(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use fathom_protocol::{ModelApi, ModelProfile};
+    use fathom_protocol::ModelProfile;
 
     use super::super::is_context_overflow_error;
-    use super::{
-        StreamAccumulator, build_request_body, extract_concise_stream_error, resolve_responses_url,
-    };
+    use super::{StreamAccumulator, build_request_body, extract_concise_stream_error};
     use crate::agent::types::PromptItem;
-
-    #[test]
-    fn resolves_endpoint_variants_cleanly() {
-        assert_eq!(
-            resolve_responses_url("http://127.0.0.1:8000/v1/responses"),
-            "http://127.0.0.1:8000/v1/responses"
-        );
-        assert_eq!(
-            resolve_responses_url("http://127.0.0.1:8000/v1/"),
-            "http://127.0.0.1:8000/v1/responses"
-        );
-        assert_eq!(
-            resolve_responses_url("http://127.0.0.1:8000"),
-            "http://127.0.0.1:8000/v1/responses"
-        );
-    }
 
     #[test]
     fn request_body_uses_profile_parameters_without_hardcoded_constants() {
         let profile = ModelProfile {
             id: "custom".to_string(),
-            api: ModelApi::OpenResponses,
-            base_url: "http://example.invalid/v1/responses".to_string(),
+            provider_id: "local".to_string(),
             model: "test-model".to_string(),
-            api_key_env: None,
             temperature: Some(0.25),
             max_tokens: Some(1024),
             context_window: Some(16_384),

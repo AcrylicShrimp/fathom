@@ -8,10 +8,10 @@ use fathom_capability_domain::{
 use fathom_protocol::{
     ActorId, CommitConfigGenerationRequest, CompactRoomRequest, ConfigGeneration,
     CreateActorRequest, CreateRoomRequest, CreateScheduleRequest, CreateWorkspaceRequest,
-    DeleteManagedAgentRequest, ExecutionId, ModelApi, ModelProfile, PolicyEffect, PolicyRule,
-    RollbackConfigRequest, Room, RoomEventKind, RoomId, Schedule, ScheduleId, ScheduleSpecKind,
-    UpdateActorRequest, UpdateScheduleRequest, UpsertManagedAgentInput, UpsertManagedAgentRequest,
-    WorkspaceId,
+    DeleteManagedAgentRequest, ExecutionId, ModelApi, ModelProfile, ModelProvider, PolicyEffect,
+    PolicyRule, ProviderCatalog, RollbackConfigRequest, Room, RoomEventKind, RoomId, Schedule,
+    ScheduleId, ScheduleSpecKind, UpdateActorRequest, UpdateScheduleRequest,
+    UpsertManagedAgentInput, UpsertManagedAgentRequest, WorkspaceId,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -43,6 +43,7 @@ const HARNESS_UPDATE_GLOBAL_CONFIG_KEY: CapabilityActionKey = CapabilityActionKe
 const HARNESS_ROLLBACK_CONFIG_KEY: CapabilityActionKey = CapabilityActionKey(19);
 const HARNESS_CANCEL_EXECUTION_KEY: CapabilityActionKey = CapabilityActionKey(20);
 const HARNESS_COMPACT_ROOM_KEY: CapabilityActionKey = CapabilityActionKey(21);
+const HARNESS_LIST_MODEL_CATALOG_KEY: CapabilityActionKey = CapabilityActionKey(22);
 
 const DEFAULT_SCHEDULE_RUN_LIMIT: usize = 20;
 const MAX_SCHEDULE_RUN_LIMIT: usize = 100;
@@ -325,7 +326,7 @@ impl CapabilityDomain for HarnessDomain {
                                 "soul": { "type": "string" },
                                 "model_profile_id": {
                                     "type": ["string", "null"],
-                                    "description": "Optional model profile ID from global.model_profiles (inspect available profiles via harness__get_config); omit or null to use global.default_model_profile_id."
+                                    "description": "Optional model profile ID from global.model_profiles (inspect available profiles via harness__get_config and catalog models/efforts via harness__list_model_catalog); omit or null to use global.default_model_profile_id."
                                 },
                                 "capability_domains": {
                                     "type": "array",
@@ -370,7 +371,7 @@ impl CapabilityDomain for HarnessDomain {
                         "soul": { "type": "string" },
                         "model_profile_id": {
                             "type": ["string", "null"],
-                            "description": "Optional model profile ID from global.model_profiles (inspect available profiles via harness__get_config); omit or null to use global.default_model_profile_id."
+                            "description": "Optional model profile ID from global.model_profiles (inspect available profiles via harness__get_config and catalog models/efforts via harness__list_model_catalog); omit or null to use global.default_model_profile_id."
                         },
                         "capability_domains": {
                             "type": "array",
@@ -401,7 +402,7 @@ impl CapabilityDomain for HarnessDomain {
             CapabilityActionDefinition {
                 key: HARNESS_GET_CONFIG_KEY,
                 action_name: "get_config",
-                description: "Inspect a specific config generation (by gen_id) or the active config generation, including global.model_profiles (IDs, models, reasoning_effort), default/router profile IDs, actors, and recent generation history.",
+                description: "Inspect a specific config generation (by gen_id) or the active config generation, including global.model_providers, global.model_profiles (provider_id, model, context_window, reasoning_effort), default/router profile IDs, actors, and recent generation history.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -414,7 +415,7 @@ impl CapabilityDomain for HarnessDomain {
             CapabilityActionDefinition {
                 key: HARNESS_UPDATE_GLOBAL_CONFIG_KEY,
                 action_name: "update_global_config",
-                description: "Commit a new config generation patching global instructions, model profiles, router_model_profile_id (null disables routing), policy_rules, max_boot_attempts, or boot_listen_addr.",
+                description: "Commit a new config generation patching global instructions, model providers/profiles, router_model_profile_id (null disables routing), policy_rules, max_boot_attempts, or boot_listen_addr.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -423,7 +424,7 @@ impl CapabilityDomain for HarnessDomain {
                         "instructions": { "type": "string" },
                         "default_model_profile_id": { "type": "string" },
                         "router_model_profile_id": { "type": ["string", "null"] },
-                        "upsert_model_profiles": {
+                        "upsert_model_providers": {
                             "type": "array",
                             "items": {
                                 "type": "object",
@@ -431,14 +432,31 @@ impl CapabilityDomain for HarnessDomain {
                                     "id": { "type": "string" },
                                     "api": { "type": "string", "enum": ["open_responses", "gemini"] },
                                     "base_url": { "type": "string" },
-                                    "model": { "type": "string" },
                                     "api_key_env": { "type": ["string", "null"] },
+                                    "catalog_provider": { "type": ["string", "null"] }
+                                },
+                                "required": ["id", "base_url"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "remove_model_provider_ids": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "upsert_model_profiles": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "provider_id": { "type": "string" },
+                                    "model": { "type": "string" },
                                     "temperature": { "type": ["number", "null"] },
                                     "max_tokens": { "type": ["integer", "null"] },
                                     "context_window": { "type": ["integer", "null"] },
                                     "reasoning_effort": { "type": ["string", "null"] }
                                 },
-                                "required": ["id", "base_url", "model"],
+                                "required": ["id", "provider_id", "model"],
                                 "additionalProperties": false
                             }
                         },
@@ -514,6 +532,21 @@ impl CapabilityDomain for HarnessDomain {
                     "additionalProperties": false
                 }),
             },
+            CapabilityActionDefinition {
+                key: HARNESS_LIST_MODEL_CATALOG_KEY,
+                action_name: "list_model_catalog",
+                description: "Inspect the server-synced model catalog (models, context windows, max output tokens, and supported reasoning_effort values per provider). Set sync=true to refresh live provider /models and models.dev metadata.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "provider_id": { "type": "string" },
+                        "sync": { "type": "boolean", "default": false },
+                        "force_refresh": { "type": "boolean", "default": false }
+                    },
+                    "required": [],
+                    "additionalProperties": false
+                }),
+            },
         ]
     }
 
@@ -553,6 +586,7 @@ impl CapabilityDomain for HarnessDomain {
                 HARNESS_ROLLBACK_CONFIG_KEY => self.rollback_config(&actor_id, args).await,
                 HARNESS_CANCEL_EXECUTION_KEY => self.cancel_execution(&actor_id, args).await,
                 HARNESS_COMPACT_ROOM_KEY => self.compact_room(&room_id, &actor_id, args),
+                HARNESS_LIST_MODEL_CATALOG_KEY => self.list_model_catalog(&actor_id, args).await,
                 other => Err(CapabilityActionResult::runtime_error(
                     "unknown_action_key",
                     format!("harness domain does not recognize action key {}", other.0),
@@ -753,14 +787,33 @@ struct GetConfigArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ModelProfileArg {
+struct ListModelCatalogArgs {
+    provider_id: Option<String>,
+    #[serde(default)]
+    sync: bool,
+    #[serde(default)]
+    force_refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelProviderArg {
     id: String,
     #[serde(default)]
     api: ModelApi,
     base_url: String,
-    model: String,
     #[serde(default)]
     api_key_env: Option<String>,
+    #[serde(default)]
+    catalog_provider: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelProfileArg {
+    id: String,
+    provider_id: String,
+    model: String,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -793,6 +846,10 @@ struct UpdateGlobalConfigArgs {
     default_model_profile_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_some")]
     router_model_profile_id: Option<Option<String>>,
+    #[serde(default)]
+    upsert_model_providers: Vec<ModelProviderArg>,
+    #[serde(default)]
+    remove_model_provider_ids: Vec<String>,
     #[serde(default)]
     upsert_model_profiles: Vec<ModelProfileArg>,
     #[serde(default)]
@@ -1450,6 +1507,8 @@ impl HarnessDomain {
         if args.instructions.is_none()
             && args.default_model_profile_id.is_none()
             && args.router_model_profile_id.is_none()
+            && args.upsert_model_providers.is_empty()
+            && args.remove_model_provider_ids.is_empty()
             && args.upsert_model_profiles.is_empty()
             && args.remove_model_profile_ids.is_empty()
             && args.policy_rules.is_none()
@@ -1476,19 +1535,39 @@ impl HarnessDomain {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
         }
+        for provider in args.upsert_model_providers {
+            let id = parse_non_empty(&provider.id, "upsert_model_providers[].id")?;
+            payload.global.model_providers.insert(
+                id.clone(),
+                ModelProvider {
+                    id,
+                    api: provider.api,
+                    base_url: provider.base_url.trim().to_string(),
+                    api_key_env: provider
+                        .api_key_env
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    catalog_provider: provider
+                        .catalog_provider
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                },
+            );
+        }
+        for remove_id in args.remove_model_provider_ids {
+            let key = parse_non_empty(&remove_id, "remove_model_provider_ids[]")?;
+            payload.global.model_providers.remove(&key);
+        }
         for profile in args.upsert_model_profiles {
             let id = parse_non_empty(&profile.id, "upsert_model_profiles[].id")?;
+            let provider_id =
+                parse_non_empty(&profile.provider_id, "upsert_model_profiles[].provider_id")?;
             payload.global.model_profiles.insert(
                 id.clone(),
                 ModelProfile {
                     id,
-                    api: profile.api,
-                    base_url: profile.base_url.trim().to_string(),
+                    provider_id,
                     model: profile.model.trim().to_string(),
-                    api_key_env: profile
-                        .api_key_env
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty()),
                     temperature: profile.temperature,
                     max_tokens: profile.max_tokens,
                     context_window: profile.context_window,
@@ -1653,6 +1732,101 @@ impl HarnessDomain {
             targets
         ))
     }
+
+    async fn list_model_catalog(
+        &self,
+        caller: &ActorId,
+        args: Value,
+    ) -> Result<String, CapabilityActionResult> {
+        let args: ListModelCatalogArgs = parse_args("harness__list_model_catalog", args)?;
+        let filter_pid = args
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let snapshot = self.control.snapshot();
+        let active_provider_ids: Vec<String> = match filter_pid {
+            Some(pid) => vec![pid.to_string()],
+            None => snapshot
+                .payload
+                .global
+                .model_providers
+                .keys()
+                .cloned()
+                .collect(),
+        };
+
+        let mut catalogs = std::collections::BTreeMap::<String, ProviderCatalog>::new();
+        if args.sync {
+            for pid in &active_provider_ids {
+                let synced = self
+                    .control
+                    .sync_provider_catalog(caller, pid, args.force_refresh)
+                    .await
+                    .map_err(map_app_error)?;
+                catalogs.insert(pid.clone(), synced.catalog);
+            }
+        } else {
+            let mut listed = self
+                .control
+                .list_model_catalog(caller)
+                .map_err(map_app_error)?
+                .providers;
+            if let Some(pid) = filter_pid {
+                if !snapshot.payload.global.model_providers.contains_key(pid) {
+                    return Err(map_app_error(crate::error::AppError::NotFound(format!(
+                        "model provider `{pid}` does not exist in active config"
+                    ))));
+                }
+                listed.retain(|k, _| k == pid);
+            }
+            catalogs = listed;
+        }
+
+        if active_provider_ids.is_empty() {
+            return Ok("(no model providers configured)".to_string());
+        }
+
+        let mut sections = Vec::new();
+        for pid in active_provider_ids {
+            match catalogs.get(&pid) {
+                Some(cat) => {
+                    let mut lines = vec![format!(
+                        "provider `{}` (synced_at_unix_ms={}, models={}):",
+                        cat.provider_id,
+                        cat.synced_at_unix_ms,
+                        cat.models.len()
+                    )];
+                    if !cat.warnings.is_empty() {
+                        lines.push(format!("  warnings: {:?}", cat.warnings));
+                    }
+                    if cat.models.is_empty() {
+                        lines.push("  (no models returned)".to_string());
+                    } else {
+                        for m in &cat.models {
+                            lines.push(format!(
+                                "  - {} | ctx={:?} | max_out={:?} | efforts={:?} | tool_call={} | source={:?}",
+                                m.id,
+                                m.context_window,
+                                m.max_output_tokens,
+                                m.reasoning_efforts,
+                                m.tool_call,
+                                m.source
+                            ));
+                        }
+                    }
+                    sections.push(lines.join("\n"));
+                }
+                None => {
+                    sections.push(format!(
+                        "provider `{pid}`: (not synced yet — call harness__list_model_catalog with sync=true)"
+                    ));
+                }
+            }
+        }
+        Ok(sections.join("\n\n"))
+    }
 }
 
 fn parse_non_empty(raw: &str, field: &str) -> Result<String, CapabilityActionResult> {
@@ -1774,9 +1948,15 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        HARNESS_UPDATE_GLOBAL_CONFIG_KEY, HARNESS_UPSERT_MANAGED_AGENT_KEY, HarnessDomain,
+        HARNESS_LIST_MODEL_CATALOG_KEY, HARNESS_UPDATE_GLOBAL_CONFIG_KEY,
+        HARNESS_UPSERT_MANAGED_AGENT_KEY, HarnessDomain,
     };
     use crate::control::ControlPlane;
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use fathom_protocol::{ModelApi, ModelProvider};
+    use tokio::net::TcpListener;
 
     fn ctx(actor_id: &str) -> CapabilityDomainContext {
         CapabilityDomainContext {
@@ -1944,5 +2124,137 @@ mod tests {
             denied.outcome,
             Err(ActionError::RuntimeError(err)) if err.code == "forbidden"
         ));
+    }
+
+    #[tokio::test]
+    async fn harness_manages_providers_profiles_and_lists_model_catalog() {
+        let mock_app = Router::new()
+            .route(
+                "/api.json",
+                get(|| async {
+                    axum::Json(json!({
+                        "google-vertex": {
+                            "models": {
+                                "gemini-4-hydrogen": {
+                                    "id": "gemini-4-hydrogen",
+                                    "name": "Gemini 4 Hydrogen",
+                                    "reasoning": true,
+                                    "reasoning_options": [
+                                        {"type": "effort", "values": ["low", "medium", "high", "xhigh"]}
+                                    ],
+                                    "tool_call": true,
+                                    "limit": {"context": 1048576, "output": 65536},
+                                    "modalities": {"output": ["text"]},
+                                    "provider": {"npm": "@ai-sdk/google-vertex"}
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/publishers/google/models",
+                get(|| async { StatusCode::NOT_FOUND }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        let dir = tempdir().expect("tempdir");
+        let (control, _) =
+            ControlPlane::open(&dir.path().join("fathom.db"), "127.0.0.1:0").expect("open control");
+        let control = control.with_models_dev_url(Some(format!("{base_url}/api.json")));
+        let admin = ActorId::new("admin");
+        let arch = ActorId::new("architect");
+        control
+            .create_actor(
+                &admin,
+                CreateActorRequest {
+                    parent_gen_id: 1,
+                    reason: "add architect".to_string(),
+                    id: arch,
+                    display_name: "Architect".to_string(),
+                    profile: "Systems".to_string(),
+                    debounce_ms: 0,
+                    disabled: false,
+                    managed_agent: Some(UpsertManagedAgentInput {
+                        soul: "Plan".to_string(),
+                        model_profile_id: None,
+                        capability_domains: BTreeSet::from(["harness".to_string()]),
+                    }),
+                },
+            )
+            .expect("create architect");
+
+        let domain = HarnessDomain::new(control.clone());
+        let update_res = domain
+            .execute(
+                ctx("architect"),
+                HARNESS_UPDATE_GLOBAL_CONFIG_KEY,
+                json!({
+                    "upsert_model_providers": [{
+                        "id": "vertex",
+                        "api": "gemini",
+                        "base_url": format!("{base_url}/v1/publishers/google"),
+                        "catalog_provider": "google-vertex"
+                    }],
+                    "upsert_model_profiles": [{
+                        "id": "hydrogen-fast",
+                        "provider_id": "vertex",
+                        "model": "gemini-4-hydrogen",
+                        "context_window": 1048576,
+                        "reasoning_effort": "low"
+                    }]
+                }),
+            )
+            .await;
+        update_res.outcome.expect("upsert provider and profile");
+
+        let snap = control.snapshot();
+        assert_eq!(
+            snap.payload.global.model_providers.get("vertex"),
+            Some(&ModelProvider {
+                id: "vertex".to_string(),
+                api: ModelApi::Gemini,
+                base_url: format!("{base_url}/v1/publishers/google"),
+                api_key_env: None,
+                catalog_provider: Some("google-vertex".to_string()),
+            })
+        );
+        assert_eq!(
+            snap.payload.global.model_profiles["hydrogen-fast"].provider_id,
+            "vertex"
+        );
+
+        let sync_res = domain
+            .execute(
+                ctx("architect"),
+                HARNESS_LIST_MODEL_CATALOG_KEY,
+                json!({
+                    "provider_id": "vertex",
+                    "sync": true
+                }),
+            )
+            .await;
+        let out = sync_res.outcome.expect("sync catalog");
+        assert!(out.output.contains("gemini-4-hydrogen"));
+        assert!(out.output.contains("1048576"));
+        assert!(out.output.contains("xhigh"));
+
+        let cached_res = domain
+            .execute(
+                ctx("architect"),
+                HARNESS_LIST_MODEL_CATALOG_KEY,
+                json!({
+                    "provider_id": "vertex",
+                    "sync": false
+                }),
+            )
+            .await;
+        let cached_out = cached_res.outcome.expect("read cached catalog");
+        assert!(cached_out.output.contains("gemini-4-hydrogen"));
     }
 }

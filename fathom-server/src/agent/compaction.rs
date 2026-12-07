@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use fathom_protocol::{ActorId, CompactionTrigger, ExecutionId, ModelProfile, RoomId};
+use fathom_protocol::{
+    ActorId, CompactionTrigger, ExecutionId, ModelProfile, ModelProvider, RoomId,
+};
 
 use crate::store::checkpoints::PromptCheckpoint;
 use crate::util::truncate_utf8_head_tail;
@@ -206,8 +208,10 @@ pub(crate) fn plan_compaction(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn summarize_compaction_plan(
     responses: &ModelClient,
+    provider: &ModelProvider,
     profile: &ModelProfile,
     actor_id: &ActorId,
     room_id: &RoomId,
@@ -281,7 +285,7 @@ pub async fn summarize_compaction_plan(
             },
         ];
 
-        let outcome = responses.invoke(profile, &messages, &[]).await?;
+        let outcome = responses.invoke(provider, profile, &messages, &[]).await?;
         let summary = outcome
             .assistant_outputs
             .into_iter()
@@ -347,7 +351,7 @@ fn partition_summarizable_chunks(lines: &[String], max_chunk_bytes: usize) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use fathom_protocol::{CompactionTrigger, ExecutionId, ModelApi, ModelProfile};
+    use fathom_protocol::{CompactionTrigger, ExecutionId, ModelProfile};
 
     use super::{
         CompactionBudget, DEFAULT_CONTEXT_WINDOW_TOKENS, estimate_tokens_from_bytes,
@@ -358,10 +362,8 @@ mod tests {
     fn test_profile(context_window: Option<u32>, max_tokens: Option<u32>) -> ModelProfile {
         ModelProfile {
             id: "test".to_string(),
-            api: ModelApi::OpenResponses,
-            base_url: "http://example.invalid/v1/responses".to_string(),
+            provider_id: "local".to_string(),
             model: "test-model".to_string(),
-            api_key_env: None,
             temperature: None,
             max_tokens,
             context_window,

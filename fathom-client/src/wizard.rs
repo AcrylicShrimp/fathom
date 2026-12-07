@@ -17,17 +17,18 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
 
-use fathom_protocol::ModelApi;
+use fathom_protocol::{
+    BUILTIN_PROVIDER_TEMPLATES, ModelProvider, ProbeModelRequest, ProviderTemplate,
+};
 
-use crate::api::{FathomClient, probe_model};
+use crate::api::FathomClient;
+use crate::bootstrap::{StarterBootstrapConfig, bootstrap_server_with_starter_agent};
 use crate::registry::{
-    RemoteServerProfile, ServerOrigin, ServerTarget, next_available_local_port,
+    RemoteServerProfile, ServerOrigin, ServerTarget, load_local_server, next_available_local_port,
     next_available_local_server_id, server_db_path, server_env_path, upsert_dotenv_var,
     upsert_remote_server, validate_server_id,
 };
-use crate::server_ctl::{
-    LocalModelBootstrap, bootstrap_local_server_with_starter_agent, start_local_server,
-};
+use crate::server_ctl::{is_pid_alive, start_local_server, stop_local_server};
 use crate::text::{TextEditor, display_width, truncate_display_width};
 use crate::util::now_unix_ms;
 
@@ -45,93 +46,13 @@ pub enum WizardScreen {
     RemoteForm,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModelPreset {
-    LocalOmlx,
-    OpenAi,
-    VertexGemini,
-    GeminiAiStudio,
-    Custom,
-}
-
-impl ModelPreset {
-    const ALL: [Self; 5] = [
-        Self::LocalOmlx,
-        Self::OpenAi,
-        Self::VertexGemini,
-        Self::GeminiAiStudio,
-        Self::Custom,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::LocalOmlx => "Local oMLX / vLLM",
-            Self::OpenAi => "OpenAI",
-            Self::VertexGemini => "Vertex AI (Gemini)",
-            Self::GeminiAiStudio => "Google AI Studio (Gemini)",
-            Self::Custom => "Custom OpenResponses",
-        }
-    }
-
-    fn api(self) -> ModelApi {
-        match self {
-            Self::VertexGemini | Self::GeminiAiStudio => ModelApi::Gemini,
-            Self::LocalOmlx | Self::OpenAi | Self::Custom => ModelApi::OpenResponses,
-        }
-    }
-
-    fn default_context_window(self) -> u32 {
-        match self {
-            Self::VertexGemini | Self::GeminiAiStudio => 1_048_576,
-            Self::OpenAi => 128_000,
-            Self::LocalOmlx | Self::Custom => 32_768,
-        }
-    }
-
-    fn defaults(self) -> (&'static str, &'static str, &'static str) {
-        match self {
-            Self::LocalOmlx => (
-                "http://127.0.0.1:8000/v1/responses",
-                "default-model",
-                "OMLX_API_KEY",
-            ),
-            Self::OpenAi => (
-                "https://api.openai.com/v1/responses",
-                "gpt-4.1-mini",
-                "OPENAI_API_KEY",
-            ),
-            Self::VertexGemini => (
-                "https://aiplatform.googleapis.com/v1/publishers/google",
-                "gemini-4-hydrogen",
-                "X_GOOG_API_KEY",
-            ),
-            Self::GeminiAiStudio => (
-                "https://generativelanguage.googleapis.com/v1beta",
-                "gemini-2.5-flash",
-                "GEMINI_API_KEY",
-            ),
-            Self::Custom => ("http://127.0.0.1:8000/v1/responses", "", ""),
-        }
-    }
-
-    fn next(self) -> Self {
-        let idx = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
-        Self::ALL[(idx + 1) % Self::ALL.len()]
-    }
-
-    fn prev(self) -> Self {
-        let idx = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
-        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct WizardState {
     pub home: PathBuf,
     pub allow_cancel: bool,
     pub screen: WizardScreen,
     pub mode_idx: usize,
-    pub preset: ModelPreset,
+    pub template_idx: usize,
     pub local_server_focus: usize,
     pub local_model_focus: usize,
     pub local_id: TextEditor,
@@ -159,22 +80,21 @@ impl WizardState {
         } else {
             format!("127.0.0.1:{default_port}")
         };
-        let preset = ModelPreset::LocalOmlx;
-        let (base_url, model, env_name) = preset.defaults();
+        let tmpl = &BUILTIN_PROVIDER_TEMPLATES[0];
 
         Self {
             home: home.to_path_buf(),
             allow_cancel,
             screen: WizardScreen::ChooseMode,
             mode_idx: 0,
-            preset,
+            template_idx: 0,
             local_server_focus: 0,
             local_model_focus: 0,
             local_id: TextEditor::with_text(default_id),
             local_addr: TextEditor::with_text(default_addr),
-            base_url: TextEditor::with_text(base_url),
-            model: TextEditor::with_text(model),
-            api_key_env: TextEditor::with_text(env_name),
+            base_url: TextEditor::with_text(tmpl.default_base_url),
+            model: TextEditor::new(),
+            api_key_env: TextEditor::with_text(tmpl.default_api_key_env),
             api_key_val: TextEditor::new(),
             remote_focus: 0,
             remote_url: TextEditor::with_text("http://127.0.0.1:7700"),
@@ -187,12 +107,15 @@ impl WizardState {
         }
     }
 
-    fn apply_preset(&mut self, preset: ModelPreset) {
-        self.preset = preset;
-        let (url, model, env) = preset.defaults();
-        self.base_url.set_text(url);
-        self.model.set_text(model);
-        self.api_key_env.set_text(env);
+    pub fn provider_template(&self) -> &'static ProviderTemplate {
+        &BUILTIN_PROVIDER_TEMPLATES[self.template_idx.min(BUILTIN_PROVIDER_TEMPLATES.len() - 1)]
+    }
+
+    fn apply_template(&mut self, idx: usize) {
+        self.template_idx = idx % BUILTIN_PROVIDER_TEMPLATES.len();
+        let tmpl = self.provider_template();
+        self.base_url.set_text(tmpl.default_base_url);
+        self.api_key_env.set_text(tmpl.default_api_key_env);
         self.error_msg = None;
     }
 
@@ -310,12 +233,13 @@ pub fn handle_wizard_key(state: &mut WizardState, key: KeyEvent) -> WizardComman
                     return WizardCommand::SubmitLocal { verify_model: true };
                 }
                 KeyCode::Left if state.local_model_focus == 0 => {
-                    let prev = state.preset.prev();
-                    state.apply_preset(prev);
+                    let count = BUILTIN_PROVIDER_TEMPLATES.len();
+                    let prev = (state.template_idx + count - 1) % count;
+                    state.apply_template(prev);
                 }
                 KeyCode::Right if state.local_model_focus == 0 => {
-                    let next = state.preset.next();
-                    state.apply_preset(next);
+                    let next = (state.template_idx + 1) % BUILTIN_PROVIDER_TEMPLATES.len();
+                    state.apply_template(next);
                 }
                 _ => {
                     if let Some(editor) = state.active_local_model_editor_mut() {
@@ -419,11 +343,6 @@ pub async fn execute_local_wizard_submit(
         None
     };
 
-    let api = state.preset.api();
-    if verify_model {
-        probe_model(api, &base_url, &model, effective_key.as_deref()).await?;
-    }
-
     if !api_key_val_trimmed.is_empty() {
         let env_name = api_key_env
             .as_deref()
@@ -433,20 +352,48 @@ pub async fn execute_local_wizard_submit(
             env_name,
             &api_key_val_trimmed,
         )?;
+        if let Some(existing) = load_local_server(&state.home, &id)?
+            && existing.pid.is_some_and(is_pid_alive)
+        {
+            let _ = stop_local_server(&state.home, &id).await?;
+        }
     }
 
     let rec = start_local_server(&state.home, &id, Some(addr)).await?;
     let server_url = format!("http://{}", rec.listen_addr);
     let client = FathomClient::new(&server_url, rec.admin_token.clone());
-    let model_cfg = LocalModelBootstrap {
-        api,
+
+    let tmpl = state.provider_template();
+    if verify_model {
+        client
+            .probe_model(&ProbeModelRequest {
+                api: tmpl.api,
+                base_url: base_url.clone(),
+                model: model.clone(),
+                api_key_env: api_key_env.clone(),
+                api_key: effective_key,
+            })
+            .await?;
+    }
+
+    let provider = ModelProvider {
+        id: tmpl.id.to_string(),
+        api: tmpl.api,
         base_url,
-        model,
         api_key_env,
-        context_window: Some(state.preset.default_context_window()),
-        reasoning_effort: Some("high".to_string()),
+        catalog_provider: tmpl.catalog_provider.map(str::to_string),
     };
-    let _room = bootstrap_local_server_with_starter_agent(&client, &model_cfg).await?;
+    let _room = bootstrap_server_with_starter_agent(
+        &client,
+        &StarterBootstrapConfig {
+            provider,
+            model,
+            default_reasoning_effort: None,
+            context_window: None,
+            sync_catalog: true,
+        },
+    )
+    .await?;
 
     Ok(ServerTarget {
         id: rec.id.clone(),
@@ -590,7 +537,7 @@ fn draw_choose_mode(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
     let options = [
         (
             "New Local Server",
-            "Configure an OpenResponses model, start a background daemon, and chat with `@fathom`.",
+            "Configure a model provider, start a background daemon, and chat with `@fathom`.",
         ),
         (
             "Connect to Existing / Remote Server",
@@ -735,9 +682,10 @@ fn draw_local_model_form(frame: &mut Frame<'_>, area: Rect, state: &WizardState)
     } else {
         "  "
     };
+    let tmpl = state.provider_template();
     let preset_line = Paragraph::new(Line::from(vec![
-        Span::styled(format!("{preset_prefix}Preset: "), preset_style),
-        Span::styled(format!("< {} >", state.preset.label()), preset_style),
+        Span::styled(format!("{preset_prefix}Provider: "), preset_style),
+        Span::styled(format!("< {} >", tmpl.label), preset_style),
         Span::styled(
             "  (Left/Right to switch)",
             Style::default().fg(Color::DarkGray),
@@ -751,7 +699,7 @@ fn draw_local_model_form(frame: &mut Frame<'_>, area: Rect, state: &WizardState)
         && std::env::var(env_name)
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
-    let env_suffix = if env_name.is_empty() && state.preset.api() == ModelApi::Gemini {
+    let env_suffix = if env_name.is_empty() && tmpl.supports_gcp_adc {
         " (empty = GCP ADC / gcloud)"
     } else if env_detected {
         " (detected in env)"
@@ -761,7 +709,7 @@ fn draw_local_model_form(frame: &mut Frame<'_>, area: Rect, state: &WizardState)
 
     let fields: [(&str, &TextEditor, bool, &str); 4] = [
         ("Base URL    ", &state.base_url, false, ""),
-        ("Model Name  ", &state.model, false, ""),
+        ("Model Name  ", &state.model, false, " (required model ID)"),
         ("API Key Env ", &state.api_key_env, false, env_suffix),
         (
             "API Key Val ",
@@ -1101,24 +1049,36 @@ mod tests {
         ));
         assert_eq!(state.screen, WizardScreen::LocalModelForm);
 
-        // Preset switching on focus=0 updates model defaults cleanly.
+        // Provider template switching on focus=0 updates connection defaults cleanly.
         assert_eq!(state.local_model_focus, 0);
+        assert_eq!(state.provider_template().id, "local");
         let _ = handle_wizard_key(&mut state, press(KeyCode::Right));
-        assert_eq!(state.preset, ModelPreset::OpenAi);
-        assert_eq!(state.model.as_str(), "gpt-4.1-mini");
+        assert_eq!(state.provider_template().id, "openai");
+        assert_eq!(state.provider_template().catalog_provider, Some("openai"));
+        assert_eq!(state.api_key_env.as_str(), "OPENAI_API_KEY");
 
         let _ = handle_wizard_key(&mut state, press(KeyCode::Right));
-        assert_eq!(state.preset, ModelPreset::VertexGemini);
-        assert_eq!(state.preset.api(), fathom_protocol::ModelApi::Gemini);
-        assert_eq!(state.model.as_str(), "gemini-4-hydrogen");
+        assert_eq!(state.provider_template().id, "vertex");
+        assert_eq!(
+            state.provider_template().api,
+            fathom_protocol::ModelApi::Gemini
+        );
+        assert_eq!(
+            state.provider_template().catalog_provider,
+            Some("google-vertex")
+        );
+        assert_eq!(state.api_key_env.as_str(), "X_GOOG_API_KEY");
 
         let _ = handle_wizard_key(&mut state, press(KeyCode::Right));
-        assert_eq!(state.preset, ModelPreset::GeminiAiStudio);
-        assert_eq!(state.preset.api(), fathom_protocol::ModelApi::Gemini);
-        assert_eq!(state.model.as_str(), "gemini-2.5-flash");
+        assert_eq!(state.provider_template().id, "google");
+        assert_eq!(
+            state.provider_template().api,
+            fathom_protocol::ModelApi::Gemini
+        );
+        assert_eq!(state.provider_template().catalog_provider, Some("google"));
 
         let _ = handle_wizard_key(&mut state, press(KeyCode::Left));
-        assert_eq!(state.preset, ModelPreset::VertexGemini);
+        assert_eq!(state.provider_template().id, "vertex");
 
         // Esc returns to Step 1/2 preserving entered server values.
         let _ = handle_wizard_key(&mut state, press(KeyCode::Esc));

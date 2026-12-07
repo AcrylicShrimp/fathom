@@ -14,6 +14,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agent::catalog::resolve_default_models_dev_url;
 use anyhow::{Context, Result};
 use tokio::net::TcpListener;
 use tracing::info;
@@ -28,6 +29,7 @@ pub struct ServerOptions {
     pub db_path: PathBuf,
     pub listen_addr: SocketAddr,
     pub foreground_wait_budget: Duration,
+    pub models_dev_url: Option<String>,
 }
 
 impl ServerOptions {
@@ -36,7 +38,13 @@ impl ServerOptions {
             db_path,
             listen_addr,
             foreground_wait_budget: Duration::from_secs(10),
+            models_dev_url: resolve_default_models_dev_url(),
         }
+    }
+
+    pub fn with_models_dev_url(mut self, url: Option<String>) -> Self {
+        self.models_dev_url = url;
+        self
     }
 }
 
@@ -73,6 +81,7 @@ pub async fn start_server(options: ServerOptions) -> Result<StartedServer> {
     let (control, bootstrap_admin_token) =
         ControlPlane::open(&options.db_path, &options.listen_addr.to_string())
             .map_err(|err| anyhow::anyhow!("failed to open fathom control plane: {err}"))?;
+    let control = control.with_models_dev_url(options.models_dev_url);
 
     let bind_addr: SocketAddr = control
         .snapshot()

@@ -1,4 +1,5 @@
 mod actor;
+mod catalog;
 mod config;
 mod error;
 mod execution;
@@ -14,11 +15,17 @@ pub use actor::{
     IssueTokenRequest, IssueTokenResponse, ListActorsResponse, ListTokensResponse, ManagedAgent,
     MeResponse, UpdateActorRequest, UpsertManagedAgentInput, UpsertManagedAgentRequest,
 };
+pub use catalog::{
+    BUILTIN_PROVIDER_TEMPLATES, CatalogModel, CatalogSource, ListModelCatalogResponse,
+    ProbeModelRequest, ProbeModelResponse, ProviderCatalog, ProviderTemplate,
+    SyncProviderCatalogRequest, SyncProviderCatalogResponse, build_profiles_from_catalog,
+    find_provider_template,
+};
 pub use config::{
     ApplyConfigRequest, BootConfig, CommitConfigGenerationRequest, CommitConfigGenerationResponse,
     ConfigGeneration, ConfigGenerationStatus, ConfigPayload, ExportConfigResponse, GlobalConfig,
-    ListConfigGenerationsResponse, ModelApi, ModelProfile, PolicyEffect, PolicyRule,
-    RollbackConfigRequest,
+    ListConfigGenerationsResponse, ModelApi, ModelProfile, ModelProvider, PolicyEffect, PolicyRule,
+    RollbackConfigRequest, is_loopback_http,
 };
 pub use error::ApiErrorResponse;
 pub use execution::{
@@ -57,10 +64,11 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
-        Actor, ActorId, BootConfig, CompactionTrigger, ConfigPayload, EventId, GlobalConfig,
-        ManagedAgent, MemoryReaders, MemoryStore, MessageId, ModelApi, ModelProfile, RoomEvent,
-        RoomEventKind, RoomId, RoomVisibilityRule, WorkspaceId, format_workspace_uri,
-        normalize_workspace_alias, parse_workspace_uri,
+        Actor, ActorId, BootConfig, CatalogModel, CatalogSource, CompactionTrigger, ConfigPayload,
+        EventId, GlobalConfig, ManagedAgent, MemoryReaders, MemoryStore, MessageId, ModelApi,
+        ModelProfile, ModelProvider, ProbeModelRequest, RoomEvent, RoomEventKind, RoomId,
+        RoomVisibilityRule, WorkspaceId, build_profiles_from_catalog, find_provider_template,
+        format_workspace_uri, is_loopback_http, normalize_workspace_alias, parse_workspace_uri,
     };
 
     #[test]
@@ -132,14 +140,22 @@ mod tests {
                 instructions: "Be direct.".to_string(),
                 default_model_profile_id: "local".to_string(),
                 router_model_profile_id: Some("local".to_string()),
+                model_providers: BTreeMap::from([(
+                    "local".to_string(),
+                    ModelProvider {
+                        id: "local".to_string(),
+                        api: ModelApi::OpenResponses,
+                        base_url: "http://127.0.0.1:8000/v1/responses".to_string(),
+                        api_key_env: Some("OMLX_API_KEY".to_string()),
+                        catalog_provider: None,
+                    },
+                )]),
                 model_profiles: BTreeMap::from([(
                     "local".to_string(),
                     ModelProfile {
                         id: "local".to_string(),
-                        api: ModelApi::OpenResponses,
-                        base_url: "http://127.0.0.1:8000/v1/responses".to_string(),
+                        provider_id: "local".to_string(),
                         model: "Inkling-2-Mini-Unbound-oQ4e".to_string(),
-                        api_key_env: Some("OMLX_API_KEY".to_string()),
                         temperature: None,
                         max_tokens: Some(4096),
                         context_window: Some(32_768),
@@ -177,6 +193,12 @@ mod tests {
         let decoded_payload: ConfigPayload =
             serde_json::from_str(&payload_json).expect("deserialize payload");
         assert_eq!(decoded_payload, payload);
+        let (prov, prof) = decoded_payload
+            .global
+            .resolve_model_profile("local")
+            .expect("resolve profile");
+        assert_eq!(prov.id, "local");
+        assert_eq!(prof.model, "Inkling-2-Mini-Unbound-oQ4e");
 
         let store = MemoryStore {
             id: "mem:alice:private".into(),
@@ -218,5 +240,192 @@ mod tests {
             CompactionTrigger::parse(CompactionTrigger::SelfRequested.as_str()),
             Some(CompactionTrigger::SelfRequested)
         );
+    }
+
+    #[test]
+    fn model_api_resolves_invoke_probe_and_models_list_urls() {
+        assert_eq!(
+            ModelApi::OpenResponses.resolve_invoke_url("http://127.0.0.1:8000", "m"),
+            "http://127.0.0.1:8000/v1/responses"
+        );
+        assert_eq!(
+            ModelApi::OpenResponses.resolve_invoke_url("https://api.openai.com/v1/", "m"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            ModelApi::OpenResponses.resolve_invoke_url("https://api.openai.com/v1/responses", "m"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            ModelApi::OpenResponses.resolve_models_list_url("https://api.openai.com/v1/responses"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            ModelApi::OpenResponses.resolve_models_list_url("http://127.0.0.1:8000"),
+            "http://127.0.0.1:8000/v1/models"
+        );
+
+        assert_eq!(
+            ModelApi::Gemini.resolve_invoke_url(
+                "https://aiplatform.googleapis.com/v1/publishers/google",
+                "gemini-4-hydrogen"
+            ),
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            ModelApi::Gemini.resolve_probe_url(
+                "https://aiplatform.googleapis.com/v1/publishers/google",
+                "models/gemini-4-hydrogen"
+            ),
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-hydrogen:generateContent"
+        );
+        assert_eq!(
+            ModelApi::Gemini.resolve_invoke_url(
+                "https://us-central1-aiplatform.googleapis.com",
+                "gemini-2.5-flash"
+            ),
+            "https://us-central1-aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            ModelApi::Gemini
+                .resolve_models_list_url("https://generativelanguage.googleapis.com/v1beta"),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+        assert_eq!(
+            ModelApi::Gemini.resolve_models_list_url(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+        assert_eq!(
+            ModelApi::Gemini.resolve_models_list_url("http://127.0.0.1:18080"),
+            "http://127.0.0.1:18080/v1beta/models"
+        );
+
+        assert!(is_loopback_http("http://localhost:8000/v1"));
+        assert!(is_loopback_http("http://127.0.0.1:7700"));
+        assert!(is_loopback_http("http://[::1]:8000"));
+        assert!(!is_loopback_http("https://127.0.0.1:8000"));
+        assert!(!is_loopback_http("https://aiplatform.googleapis.com"));
+    }
+
+    #[test]
+    fn build_profiles_from_catalog_generates_tiers_deterministically() {
+        let vertex_spec = CatalogModel {
+            id: "gemini-4-hydrogen".to_string(),
+            name: "Gemini 4 Hydrogen".to_string(),
+            context_window: Some(1_048_576),
+            max_output_tokens: Some(65_536),
+            reasoning: true,
+            reasoning_efforts: vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+            ],
+            tool_call: true,
+            source: CatalogSource::ModelsDev,
+        };
+        let profiles = build_profiles_from_catalog(
+            "vertex",
+            "gemini-4-hydrogen",
+            Some(&vertex_spec),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(profiles.len(), 5);
+        assert_eq!(
+            profiles["default"].reasoning_effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(profiles["default"].context_window, Some(1_048_576));
+        assert_eq!(profiles["router"].reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(profiles["router"].max_tokens, Some(512));
+        assert_eq!(
+            profiles["gemini-4-hydrogen-low"]
+                .reasoning_effort
+                .as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            profiles["gemini-4-hydrogen-medium"]
+                .reasoning_effort
+                .as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            profiles["gemini-4-hydrogen-xhigh"]
+                .reasoning_effort
+                .as_deref(),
+            Some("xhigh")
+        );
+        assert!(!profiles.contains_key("gemini-4-hydrogen-high"));
+
+        let flash_spec = CatalogModel {
+            id: "gemini-3-flash-preview".to_string(),
+            name: "Gemini 3 Flash".to_string(),
+            context_window: Some(1_048_576),
+            max_output_tokens: Some(65_536),
+            reasoning: true,
+            reasoning_efforts: vec![
+                "minimal".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+            ],
+            tool_call: true,
+            source: CatalogSource::Merged,
+        };
+        let flash_profiles = build_profiles_from_catalog(
+            "google",
+            "gemini-3-flash-preview",
+            Some(&flash_spec),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            flash_profiles["router"].reasoning_effort.as_deref(),
+            Some("minimal")
+        );
+        assert!(flash_profiles.contains_key("gemini-3-flash-preview-minimal"));
+
+        let unknown = build_profiles_from_catalog(
+            "custom",
+            "local-qwen",
+            None,
+            Some("medium"),
+            None,
+            None,
+            Some(65_536),
+        );
+        assert_eq!(unknown.len(), 2);
+        assert_eq!(
+            unknown["default"].reasoning_effort.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(unknown["router"].reasoning_effort, None);
+        assert_eq!(unknown["default"].context_window, Some(65_536));
+
+        let vertex_tmpl = find_provider_template("vertex").expect("vertex template");
+        assert_eq!(vertex_tmpl.catalog_provider, Some("google-vertex"));
+        assert!(vertex_tmpl.supports_gcp_adc);
+    }
+
+    #[test]
+    fn probe_request_debug_redacts_api_key() {
+        let req = ProbeModelRequest {
+            api: ModelApi::Gemini,
+            base_url: "https://aiplatform.googleapis.com".to_string(),
+            model: "gemini-4-hydrogen".to_string(),
+            api_key_env: None,
+            api_key: Some("secret-key-should-never-appear".to_string()),
+        };
+        let debug_str = format!("{req:?}");
+        assert!(!debug_str.contains("secret-key-should-never-appear"));
+        assert!(debug_str.contains("<redacted>"));
     }
 }

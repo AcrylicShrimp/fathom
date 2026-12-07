@@ -13,17 +13,20 @@ use fathom_protocol::{
     CreateMemoryStoreRequest, CreateProjectRequest, CreateRoomRequest, CreateScheduleRequest,
     CreateWorkspaceRequest, DeleteManagedAgentRequest, Execution, ExecutionId, ExecutionMode,
     ExecutionPayloadSlice, ExecutionStatus, IssueTokenRequest, IssueTokenResponse,
-    ListActorsResponse, ListConfigGenerationsResponse, MeResponse, MemoryArchiveHit,
-    MemoryCuratedEntry, MemoryId, MemoryInboxItem, MemoryStore, Project, ProjectId,
-    RollbackConfigRequest, Room, RoomEvent, RoomEventKind, RoomId, RoomMessageSearchHit,
-    RoomStreamFrame, SYSTEM_FRICTION_MEMORY_ID, Schedule, ScheduleId, ScheduleRun,
-    ScheduleRunOutcome, TokenId, UpdateActorRequest, UpdateMemoryStoreRequest,
+    ListActorsResponse, ListConfigGenerationsResponse, ListModelCatalogResponse, MeResponse,
+    MemoryArchiveHit, MemoryCuratedEntry, MemoryId, MemoryInboxItem, MemoryStore,
+    ProbeModelRequest, ProbeModelResponse, Project, ProjectId, RollbackConfigRequest, Room,
+    RoomEvent, RoomEventKind, RoomId, RoomMessageSearchHit, RoomStreamFrame,
+    SYSTEM_FRICTION_MEMORY_ID, Schedule, ScheduleId, ScheduleRun, ScheduleRunOutcome,
+    SyncProviderCatalogResponse, TokenId, UpdateActorRequest, UpdateMemoryStoreRequest,
     UpdateScheduleRequest, UpsertManagedAgentRequest, UpsertMemoryCuratedRequest, Workspace,
     WorkspaceId,
 };
 use serde_json::json;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+use crate::agent::catalog::{resolve_default_models_dev_url, sync_provider_catalog};
+use crate::agent::model::ModelClient;
 use crate::config::{
     ConfigSnapshot, DEFAULT_ADMIN_ACTOR_ID, compile_snapshot, requires_restart,
     validate_config_payload,
@@ -33,6 +36,7 @@ use crate::policy::PolicyEvaluator;
 use crate::scheduler::{ClaimedSchedule, ScheduledTurnOutcome};
 use crate::store::Store;
 use crate::store::bootstrap::bootstrap_and_prepare_boot;
+use crate::store::catalog as store_catalog;
 use crate::store::checkpoints::{self as store_checkpoints, PromptCheckpoint};
 use crate::store::config as store_config;
 use crate::store::executions as store_executions;
@@ -81,6 +85,8 @@ pub struct ControlPlane {
     room_membership_rev: Arc<AtomicU64>,
     runtime_tx: Arc<OnceLock<mpsc::UnboundedSender<RuntimeSignal>>>,
     scheduler_notify: Arc<Notify>,
+    model_client: ModelClient,
+    models_dev_url: Option<String>,
 }
 
 impl ControlPlane {
@@ -88,6 +94,7 @@ impl ControlPlane {
         db_path: &Path,
         default_listen_addr: &str,
     ) -> Result<(Self, Option<String>), AppError> {
+        let model_client = ModelClient::new().map_err(AppError::Internal)?;
         let store = Store::open(db_path)?;
         let outcome =
             store.with_conn(|conn| bootstrap_and_prepare_boot(conn, default_listen_addr))?;
@@ -103,9 +110,20 @@ impl ControlPlane {
                 room_membership_rev: Arc::new(AtomicU64::new(1)),
                 runtime_tx: Arc::new(OnceLock::new()),
                 scheduler_notify: Arc::new(Notify::new()),
+                model_client,
+                models_dev_url: resolve_default_models_dev_url(),
             },
             outcome.bootstrap_admin_token,
         ))
+    }
+
+    pub fn model_client(&self) -> &ModelClient {
+        &self.model_client
+    }
+
+    pub fn with_models_dev_url(mut self, url: Option<String>) -> Self {
+        self.models_dev_url = url;
+        self
     }
 
     pub fn attach_runtime_sender(&self, tx: mpsc::UnboundedSender<RuntimeSignal>) {
@@ -848,6 +866,57 @@ impl ControlPlane {
             generation,
             requires_restart: restart_needed,
         })
+    }
+
+    pub fn list_model_catalog(
+        &self,
+        caller: &ActorId,
+    ) -> Result<ListModelCatalogResponse, AppError> {
+        let snapshot = self.authorize(caller, "models.catalog.list", None)?;
+        let mut providers = self
+            .store
+            .with_conn(|conn| store_catalog::load_provider_catalogs(conn))?;
+        providers.retain(|id, _| snapshot.payload.global.model_providers.contains_key(id));
+        Ok(ListModelCatalogResponse { providers })
+    }
+
+    pub async fn sync_provider_catalog(
+        &self,
+        caller: &ActorId,
+        provider_id: &str,
+        force_refresh: bool,
+    ) -> Result<SyncProviderCatalogResponse, AppError> {
+        let trimmed = provider_id.trim();
+        let snapshot = self.authorize(caller, "models.catalog.sync", Some(trimmed))?;
+        let provider = snapshot
+            .payload
+            .global
+            .model_providers
+            .get(trimmed)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "model provider `{trimmed}` does not exist in active config"
+                ))
+            })?;
+        let catalog = sync_provider_catalog(
+            &self.store,
+            &self.model_client,
+            self.models_dev_url.as_deref(),
+            &provider,
+            force_refresh,
+        )
+        .await?;
+        Ok(SyncProviderCatalogResponse { catalog })
+    }
+
+    pub async fn probe_model(
+        &self,
+        caller: &ActorId,
+        req: ProbeModelRequest,
+    ) -> Result<ProbeModelResponse, AppError> {
+        self.authorize(caller, "models.probe", None)?;
+        self.model_client.probe(&req).await
     }
 
     pub async fn rollback_config(

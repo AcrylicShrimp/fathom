@@ -191,6 +191,18 @@ pub fn apply_schema(conn: &Connection) -> Result<(), AppError> {
             updated_at_ms          INTEGER NOT NULL,
             PRIMARY KEY (room_id, actor_id)
         );
+
+        CREATE TABLE IF NOT EXISTS model_catalog_providers (
+            provider_id            TEXT PRIMARY KEY,
+            synced_at_ms           INTEGER NOT NULL,
+            catalog_json           TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS external_catalog_cache (
+            source_key             TEXT PRIMARY KEY,
+            fetched_at_ms          INTEGER NOT NULL,
+            payload_json           TEXT NOT NULL
+        );
         "#,
     )?;
     Ok(())

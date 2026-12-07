@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod compaction;
 pub mod model;
 pub mod prompt;

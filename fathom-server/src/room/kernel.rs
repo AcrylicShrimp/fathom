@@ -422,18 +422,20 @@ impl RoomKernel {
             return;
         }
 
-        let router_profile = snapshot
+        let router_binding = snapshot
             .payload
             .global
             .router_model_profile_id
             .as_deref()
-            .and_then(|id| snapshot.payload.global.model_profiles.get(id))
-            .cloned();
+            .and_then(|id| snapshot.payload.global.resolve_model_profile(id))
+            .map(|(provider, profile)| (provider.clone(), profile.clone()));
 
         // In a 1:1 room (at most one active managed agent runner) or when no router profile is
         // configured, wake directly. Once >= 2 managed agents participate, always route so one
         // agent addressing a human does not unconditionally ping-pong the remaining peer agent.
-        let Some(router_profile) = router_profile.filter(|_| self.runners.len() > 1) else {
+        let Some((router_provider, router_profile)) =
+            router_binding.filter(|_| self.runners.len() > 1)
+        else {
             for actor_id in candidates {
                 wake_targets
                     .entry(actor_id)
@@ -467,6 +469,7 @@ impl RoomKernel {
                 control,
                 responses,
                 room_id,
+                router_provider,
                 router_profile,
                 sender_id,
                 seq,

@@ -11,7 +11,7 @@ use fathom_protocol::{
     ActorId, AppendMemoryInboxRequest, ArchiveMemoryInboxRequest, CommitConfigGenerationRequest,
     CreateActorRequest, CreateMemoryStoreRequest, CreateRoomRequest, CreateScheduleRequest,
     CreateWorkspaceRequest, ExecutionStatus, MemoryId, MemoryReaders, ModelApi, ModelProfile,
-    PolicyEffect, PolicyRule, RoomEvent, RoomEventKind, RoomId, RoomVisibilityRule,
+    ModelProvider, PolicyEffect, PolicyRule, RoomEvent, RoomEventKind, RoomId, RoomVisibilityRule,
     SYSTEM_FRICTION_MEMORY_ID, SYSTEM_ROOM_ID, ScheduleId, ScheduleRun, ScheduleRunOutcome,
     ScheduleSpecKind, UpdateMemoryStoreRequest, UpsertManagedAgentInput,
     UpsertMemoryCuratedRequest,
@@ -235,15 +235,23 @@ fn register_mock_profiles(control: &ControlPlane, mock_url: &str, models: &[(&st
     let snap = control.snapshot();
     let mut payload = snap.payload.clone();
     payload.global.router_model_profile_id = None;
+    payload.global.model_providers.insert(
+        "mock".to_string(),
+        ModelProvider {
+            id: "mock".to_string(),
+            api: ModelApi::OpenResponses,
+            base_url: mock_url.to_string(),
+            api_key_env: None,
+            catalog_provider: None,
+        },
+    );
     for (profile_id, model_name) in models {
         payload.global.model_profiles.insert(
             (*profile_id).to_string(),
             ModelProfile {
                 id: (*profile_id).to_string(),
-                api: ModelApi::OpenResponses,
-                base_url: mock_url.to_string(),
+                provider_id: "mock".to_string(),
                 model: (*model_name).to_string(),
-                api_key_env: None,
                 temperature: None,
                 max_tokens: Some(1024),
                 context_window: Some(32_768),

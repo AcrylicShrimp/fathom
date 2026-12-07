@@ -13,8 +13,8 @@ use fathom_protocol::{
     ActorId, AgentActivity, AgentActivityPhase, AppendRoomEventsRequest,
     CommitConfigGenerationRequest, CompactRoomRequest, CompactRoomResponse, CompactionTrigger,
     CreateActorRequest, CreateMemoryStoreRequest, CreateRoomRequest, CreateWorkspaceRequest,
-    ExecutionStatus, MemoryId, MemoryReaders, ModelApi, ModelProfile, RoomEvent, RoomEventKind,
-    RoomId, RoomStreamFrame, RoomVisibilityRule, SYSTEM_FRICTION_MEMORY_ID,
+    ExecutionStatus, MemoryId, MemoryReaders, ModelApi, ModelProfile, ModelProvider, RoomEvent,
+    RoomEventKind, RoomId, RoomStreamFrame, RoomVisibilityRule, SYSTEM_FRICTION_MEMORY_ID,
     UpsertManagedAgentInput, UpsertMemoryCuratedRequest,
 };
 use fathom_server::agent::prompt::PromptEpoch;
@@ -359,15 +359,23 @@ async fn configure_mock_models_optional_router(
     let snap = control.snapshot();
     let mut payload = snap.payload.clone();
     payload.global.router_model_profile_id = None;
+    payload.global.model_providers.insert(
+        "mock".to_string(),
+        ModelProvider {
+            id: "mock".to_string(),
+            api: ModelApi::OpenResponses,
+            base_url: mock_url.to_string(),
+            api_key_env: None,
+            catalog_provider: None,
+        },
+    );
     for (profile_id, model_name) in models {
         payload.global.model_profiles.insert(
             (*profile_id).to_string(),
             ModelProfile {
                 id: (*profile_id).to_string(),
-                api: ModelApi::OpenResponses,
-                base_url: mock_url.to_string(),
+                provider_id: "mock".to_string(),
                 model: (*model_name).to_string(),
-                api_key_env: None,
                 temperature: None,
                 max_tokens: Some(1024),
                 context_window: Some(32_768),
@@ -380,10 +388,8 @@ async fn configure_mock_models_optional_router(
             "router-mock".to_string(),
             ModelProfile {
                 id: "router-mock".to_string(),
-                api: ModelApi::OpenResponses,
-                base_url: mock_url.to_string(),
+                provider_id: "mock".to_string(),
                 model: router_model.to_string(),
-                api_key_env: None,
                 temperature: Some(0.0),
                 max_tokens: Some(256),
                 context_window: Some(32_768),
@@ -2088,14 +2094,22 @@ async fn compaction_soft_idle_hard_budget_overflow_and_graceful_degradation() {
     let snap = control.snapshot();
     let mut payload = snap.payload.clone();
     payload.global.router_model_profile_id = None;
+    payload.global.model_providers.insert(
+        "mock-compact".to_string(),
+        ModelProvider {
+            id: "mock-compact".to_string(),
+            api: ModelApi::OpenResponses,
+            base_url: mock_url.clone(),
+            api_key_env: None,
+            catalog_provider: None,
+        },
+    );
     payload.global.model_profiles.insert(
         "small-compact".to_string(),
         ModelProfile {
             id: "small-compact".to_string(),
-            api: ModelApi::OpenResponses,
-            base_url: mock_url.clone(),
+            provider_id: "mock-compact".to_string(),
             model: "mock-small".to_string(),
-            api_key_env: None,
             temperature: None,
             max_tokens: Some(500),
             context_window: Some(2_500),
@@ -4445,6 +4459,16 @@ async fn gemini_api_multi_turn_tool_calls_router_and_compaction() {
     let admin = ActorId::new("admin");
     let snap = control.snapshot();
     let mut payload = snap.payload.clone();
+    payload.global.model_providers.insert(
+        "gem-mock".to_string(),
+        ModelProvider {
+            id: "gem-mock".to_string(),
+            api: ModelApi::Gemini,
+            base_url: gem_url.clone(),
+            api_key_env: None,
+            catalog_provider: None,
+        },
+    );
     for (id, model, effort) in [
         ("gem-builder", "gem-builder", "high"),
         ("gem-reviewer", "gem-reviewer", "high"),
@@ -4454,10 +4478,8 @@ async fn gemini_api_multi_turn_tool_calls_router_and_compaction() {
             id.to_string(),
             ModelProfile {
                 id: id.to_string(),
-                api: ModelApi::Gemini,
-                base_url: gem_url.clone(),
+                provider_id: "gem-mock".to_string(),
                 model: model.to_string(),
-                api_key_env: None,
                 temperature: Some(0.1),
                 max_tokens: Some(1024),
                 context_window: Some(1_048_576),
@@ -4720,14 +4742,22 @@ async fn live_vertex_gemini_tool_turn_and_router() {
     let admin = ActorId::new("admin");
     let snap = control.snapshot();
     let mut payload = snap.payload.clone();
+    payload.global.model_providers.insert(
+        "vertex".to_string(),
+        ModelProvider {
+            id: "vertex".to_string(),
+            api: ModelApi::Gemini,
+            base_url: "https://aiplatform.googleapis.com/v1/publishers/google".to_string(),
+            api_key_env: Some("X_GOOG_API_KEY".to_string()),
+            catalog_provider: Some("google-vertex".to_string()),
+        },
+    );
     payload.global.model_profiles.insert(
         "gemini-default".to_string(),
         ModelProfile {
             id: "gemini-default".to_string(),
-            api: ModelApi::Gemini,
-            base_url: "https://aiplatform.googleapis.com/v1/publishers/google".to_string(),
+            provider_id: "vertex".to_string(),
             model: "gemini-4-hydrogen".to_string(),
-            api_key_env: Some("X_GOOG_API_KEY".to_string()),
             temperature: Some(0.1),
             max_tokens: Some(1024),
             context_window: Some(1_048_576),
@@ -4738,10 +4768,8 @@ async fn live_vertex_gemini_tool_turn_and_router() {
         "gemini-router".to_string(),
         ModelProfile {
             id: "gemini-router".to_string(),
-            api: ModelApi::Gemini,
-            base_url: "https://aiplatform.googleapis.com/v1/publishers/google".to_string(),
+            provider_id: "vertex".to_string(),
             model: "gemini-4-hydrogen".to_string(),
-            api_key_env: Some("X_GOOG_API_KEY".to_string()),
             temperature: Some(0.0),
             max_tokens: Some(256),
             context_window: Some(1_048_576),

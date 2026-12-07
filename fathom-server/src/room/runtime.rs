@@ -47,7 +47,7 @@ impl RoomRuntime {
         config: RoomRuntimeConfig,
     ) -> Result<RoomRuntimeHandle, AppError> {
         let registry = CapabilityDomainRegistry::build_default_registry(control.clone());
-        let responses = ModelClient::new().map_err(AppError::Internal)?;
+        let responses = control.model_client().clone();
 
         let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<RuntimeSignal>();
         control.attach_runtime_sender(signal_tx);

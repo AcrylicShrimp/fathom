@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use fathom_protocol::ModelProfile;
+use fathom_protocol::{ModelProfile, ModelProvider, is_loopback_http};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -24,7 +24,7 @@ const OAUTH_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 const DEFAULT_GCLOUD_TOKEN_TTL: Duration = Duration::from_secs(3000);
 
 #[derive(Debug, Clone)]
-pub(super) struct CachedGcpToken {
+pub(crate) struct CachedGcpToken {
     token: String,
     expires_at: Instant,
 }
@@ -40,20 +40,23 @@ pub(super) async fn invoke(
     http: &reqwest::Client,
     retry_policy: &RetryPolicy,
     token_cache: &Mutex<Option<CachedGcpToken>>,
+    provider: &ModelProvider,
     profile: &ModelProfile,
     prompt_items: &[PromptItem],
     tools: &[Value],
 ) -> Result<ModelInvocationOutcome, ModelError> {
-    let endpoint = resolve_gemini_stream_url(&profile.base_url, &profile.model);
+    let endpoint = provider
+        .api
+        .resolve_invoke_url(&provider.base_url, &profile.model);
     if endpoint.is_empty() {
         return Err(ModelError::non_retryable(format!(
-            "model profile `{}` has empty base_url or model",
-            profile.id
+            "model profile `{}` / provider `{}` has empty base_url or model",
+            profile.id, provider.id
         )));
     }
     let body = build_gemini_request_body(profile, prompt_items, tools);
 
-    let mut auth = resolve_gemini_auth(http, token_cache, profile, &endpoint, false).await?;
+    let mut auth = resolve_gemini_auth(http, token_cache, provider, &endpoint, false).await?;
     let mut attempts = 0usize;
     let mut refreshed_unauthorized = false;
     let max_retries = retry_policy.max_retries();
@@ -94,7 +97,8 @@ pub(super) async fn invoke(
                     && matches!(auth, GeminiAuth::Bearer(_))
                 {
                     refreshed_unauthorized = true;
-                    auth = resolve_gemini_auth(http, token_cache, profile, &endpoint, true).await?;
+                    auth =
+                        resolve_gemini_auth(http, token_cache, provider, &endpoint, true).await?;
                     continue;
                 }
 
@@ -161,74 +165,14 @@ pub(super) async fn invoke(
     }))
 }
 
-pub fn resolve_gemini_stream_url(base_url: &str, model: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let model_id = model.trim().strip_prefix("models/").unwrap_or(model.trim());
-    if trimmed.is_empty() || model_id.is_empty() {
-        return String::new();
-    }
-    if trimmed.contains(":streamGenerateContent") {
-        if trimmed.contains("alt=sse") {
-            return trimmed.to_string();
-        }
-        let sep = if trimmed.contains('?') { '&' } else { '?' };
-        return format!("{trimmed}{sep}alt=sse");
-    }
-    if trimmed.ends_with("/models") {
-        return format!("{trimmed}/{model_id}:streamGenerateContent?alt=sse");
-    }
-    if trimmed.ends_with("/publishers/google")
-        || trimmed.ends_with("/v1")
-        || trimmed.ends_with("/v1beta")
-        || trimmed.ends_with("/v1beta1")
-    {
-        return format!("{trimmed}/models/{model_id}:streamGenerateContent?alt=sse");
-    }
-    if is_bare_vertex_host(trimmed) {
-        return format!(
-            "{trimmed}/v1/publishers/google/models/{model_id}:streamGenerateContent?alt=sse"
-        );
-    }
-    format!("{trimmed}/v1beta/models/{model_id}:streamGenerateContent?alt=sse")
-}
-
-fn is_bare_vertex_host(url: &str) -> bool {
-    let Some(after_scheme) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    let host_port = after_scheme.split('/').next().unwrap_or_default();
-    let host = host_port.split(':').next().unwrap_or_default();
-    !after_scheme.contains('/')
-        && (host.eq_ignore_ascii_case("aiplatform.googleapis.com")
-            || host
-                .to_ascii_lowercase()
-                .ends_with("-aiplatform.googleapis.com"))
-}
-
-fn is_loopback_http(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or_default();
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let host = bracketed.split(']').next().unwrap_or_default();
-        return host == "::1";
-    }
-    let host = authority.split(':').next().unwrap_or_default();
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
-}
-
 async fn resolve_gemini_auth(
     http: &reqwest::Client,
     token_cache: &Mutex<Option<CachedGcpToken>>,
-    profile: &ModelProfile,
+    provider: &ModelProvider,
     endpoint: &str,
     force_refresh: bool,
 ) -> Result<GeminiAuth, ModelError> {
-    if let Some(key) = resolve_api_key(profile)? {
+    if let Some(key) = resolve_api_key(provider)? {
         return Ok(GeminiAuth::ApiKey(key));
     }
     if is_loopback_http(endpoint) {
@@ -238,7 +182,7 @@ async fn resolve_gemini_auth(
     Ok(GeminiAuth::Bearer(token))
 }
 
-async fn get_gcp_access_token(
+pub(crate) async fn get_gcp_access_token(
     http: &reqwest::Client,
     token_cache: &Mutex<Option<CachedGcpToken>>,
     force_refresh: bool,
@@ -565,7 +509,8 @@ fn build_thinking_config(model: &str, raw_effort: Option<&str>) -> Option<Value>
             "none" | "off" | "minimal" => "MINIMAL",
             "low" => "LOW",
             "medium" => "MEDIUM",
-            "high" | "xhigh" | "max" => "HIGH",
+            "high" => "HIGH",
+            "xhigh" | "max" => "XHIGH",
             _ => return None,
         };
         Some(json!({ "thinkingLevel": level }))
@@ -846,70 +791,22 @@ fn extract_gemini_usage(value: &Value) -> Option<ModelUsageMetrics> {
 
 #[cfg(test)]
 mod tests {
-    use fathom_protocol::{ModelApi, ModelProfile};
+    use fathom_protocol::ModelProfile;
     use serde_json::json;
 
-    use super::{GeminiStreamAccumulator, build_gemini_request_body, resolve_gemini_stream_url};
+    use super::{GeminiStreamAccumulator, build_gemini_request_body};
     use crate::agent::types::PromptItem;
 
     fn gemini_profile(model: &str, effort: Option<&str>) -> ModelProfile {
         ModelProfile {
             id: "gem".to_string(),
-            api: ModelApi::Gemini,
-            base_url: "https://aiplatform.googleapis.com/v1/publishers/google".to_string(),
+            provider_id: "vertex".to_string(),
             model: model.to_string(),
-            api_key_env: Some("X_GOOG_API_KEY".to_string()),
             temperature: Some(0.2),
             max_tokens: Some(1024),
             context_window: Some(1_048_576),
             reasoning_effort: effort.map(str::to_string),
         }
-    }
-
-    #[test]
-    fn resolves_gemini_and_vertex_stream_urls() {
-        assert_eq!(
-            resolve_gemini_stream_url(
-                "https://aiplatform.googleapis.com/v1/publishers/google",
-                "gemini-3-flash-preview",
-            ),
-            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3-flash-preview:streamGenerateContent?alt=sse"
-        );
-        assert_eq!(
-            resolve_gemini_stream_url(
-                "https://aiplatform.googleapis.com",
-                "models/gemini-3-flash-preview",
-            ),
-            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3-flash-preview:streamGenerateContent?alt=sse"
-        );
-        assert_eq!(
-            resolve_gemini_stream_url(
-                "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google",
-                "gemini-2.5-flash",
-            ),
-            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
-        );
-        assert_eq!(
-            resolve_gemini_stream_url(
-                "https://generativelanguage.googleapis.com/v1beta",
-                "gemini-2.5-flash",
-            ),
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
-        );
-        assert_eq!(
-            resolve_gemini_stream_url(
-                "https://generativelanguage.googleapis.com",
-                "gemini-2.5-flash",
-            ),
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
-        );
-        assert_eq!(
-            resolve_gemini_stream_url(
-                "http://127.0.0.1:9999/v1/publishers/google/models/mock:streamGenerateContent",
-                "mock",
-            ),
-            "http://127.0.0.1:9999/v1/publishers/google/models/mock:streamGenerateContent?alt=sse"
-        );
     }
 
     #[test]
@@ -1031,6 +928,13 @@ mod tests {
             legacy_body["generationConfig"]["thinkingConfig"]
                 .get("thinkingLevel")
                 .is_none()
+        );
+
+        let xhigh_profile = gemini_profile("gemini-4-hydrogen", Some("xhigh"));
+        let xhigh_body = build_gemini_request_body(&xhigh_profile, &[], &[]);
+        assert_eq!(
+            xhigh_body["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "XHIGH" })
         );
     }
 

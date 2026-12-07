@@ -1,4 +1,5 @@
 pub mod api;
+pub mod bootstrap;
 pub mod registry;
 pub mod server_ctl;
 pub mod text;

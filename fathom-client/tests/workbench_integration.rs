@@ -1,28 +1,100 @@
 use std::collections::BTreeSet;
 
 use fathom_client::api::FathomClient;
+use fathom_client::bootstrap::{
+    STARTER_AGENT_ID, StarterBootstrapConfig, bootstrap_server_with_starter_agent,
+};
 use fathom_client::registry::{
     LocalServerRecord, RemoteServerProfile, ServerOrigin, discover_all_servers, save_local_server,
     server_env_path, upsert_dotenv_var, upsert_remote_server,
 };
-use fathom_client::server_ctl::{
-    LocalModelBootstrap, STARTER_AGENT_ID, bootstrap_local_server_with_starter_agent,
-};
 use fathom_client::tui::state::{ConversationItem, RoomKey, WorkbenchOptions, WorkbenchState};
 use fathom_protocol::{
-    ActorId, EventId, ExecutionMode, ExecutionStatus, ModelApi, RoomEvent, RoomEventKind, RoomId,
+    ActorId, EventId, ExecutionMode, ExecutionStatus, ModelApi, ModelProvider, ProbeModelRequest,
+    RoomEvent, RoomEventKind, RoomId,
 };
 use fathom_server::{ServerOptions, start_server};
+use serde_json::json;
 use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+async fn spawn_mock_catalog_and_probe_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let mut total = Vec::new();
+                loop {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    total.extend_from_slice(&buf[..n]);
+                    if total.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&total);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                let (status_line, body) = if path == "/api.json" {
+                    let payload = json!({
+                        "google-vertex": {
+                            "models": {
+                                "gemini-4-hydrogen": {
+                                    "id": "gemini-4-hydrogen",
+                                    "name": "Gemini 4 Hydrogen",
+                                    "reasoning": true,
+                                    "reasoning_options": [
+                                        {"type": "effort", "values": ["low", "medium", "high", "xhigh"]}
+                                    ],
+                                    "tool_call": true,
+                                    "limit": {"context": 1048576, "output": 65536},
+                                    "modalities": {"output": ["text"]},
+                                    "provider": {"npm": "@ai-sdk/google-vertex"}
+                                }
+                            }
+                        }
+                    });
+                    ("HTTP/1.1 200 OK", payload.to_string())
+                } else if path == "/v1/responses" {
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({"id": "resp_probe", "status": "completed"}).to_string(),
+                    )
+                } else {
+                    ("HTTP/1.1 404 Not Found", String::new())
+                };
+
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
 
 #[tokio::test]
 async fn bootstrap_local_server_creates_starter_fathom_agent_and_lobby() {
+    let mock_url = spawn_mock_catalog_and_probe_server().await;
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("fathom.db");
-    let started = start_server(ServerOptions::new(
-        db_path,
-        "127.0.0.1:0".parse().expect("addr"),
-    ))
+    let started = start_server(
+        ServerOptions::new(db_path, "127.0.0.1:0".parse().expect("addr"))
+            .with_models_dev_url(Some(format!("{mock_url}/api.json"))),
+    )
     .await
     .expect("start server");
 
@@ -36,15 +108,32 @@ async fn bootstrap_local_server_creates_starter_fathom_agent_and_lobby() {
     let me = client.me().await.expect("GET /v1/me");
     assert_eq!(me.actor.id, ActorId::new("admin"));
 
-    let room = bootstrap_local_server_with_starter_agent(
-        &client,
-        &LocalModelBootstrap {
+    let probe = client
+        .probe_model(&ProbeModelRequest {
             api: ModelApi::OpenResponses,
-            base_url: "https://api.openai.com/v1/responses".to_string(),
-            model: "gpt-4.1-mini".to_string(),
-            api_key_env: Some("OPENAI_API_KEY".to_string()),
-            context_window: Some(64_000),
-            reasoning_effort: Some("high".to_string()),
+            base_url: format!("{mock_url}/v1/responses"),
+            model: "probe-ok".to_string(),
+            api_key_env: None,
+            api_key: None,
+        })
+        .await
+        .expect("probe model via server");
+    assert!(probe.ok);
+
+    let room = bootstrap_server_with_starter_agent(
+        &client,
+        &StarterBootstrapConfig {
+            provider: ModelProvider {
+                id: "vertex".to_string(),
+                api: ModelApi::Gemini,
+                base_url: format!("{mock_url}/v1/publishers/google"),
+                api_key_env: None,
+                catalog_provider: Some("google-vertex".to_string()),
+            },
+            model: "gemini-4-hydrogen".to_string(),
+            default_reasoning_effort: None,
+            context_window: None,
+            sync_catalog: true,
         },
     )
     .await
@@ -56,18 +145,64 @@ async fn bootstrap_local_server_creates_starter_fathom_agent_and_lobby() {
 
     let exported = client.export_config().await.expect("export config");
     let payload = exported.generation.payload;
+    assert_eq!(
+        payload.global.model_providers["vertex"]
+            .catalog_provider
+            .as_deref(),
+        Some("google-vertex")
+    );
     assert_eq!(payload.global.default_model_profile_id, "default");
     assert_eq!(
         payload.global.router_model_profile_id.as_deref(),
         Some("router")
     );
     assert_eq!(
-        payload.global.model_profiles["default"].model,
-        "gpt-4.1-mini"
+        payload.global.model_profiles["default"].provider_id,
+        "vertex"
     );
     assert_eq!(
-        payload.global.model_profiles["router"].model,
-        "gpt-4.1-mini"
+        payload.global.model_profiles["default"].model,
+        "gemini-4-hydrogen"
+    );
+    assert_eq!(
+        payload.global.model_profiles["default"].context_window,
+        Some(1_048_576)
+    );
+    assert_eq!(
+        payload.global.model_profiles["default"]
+            .reasoning_effort
+            .as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        payload.global.model_profiles["router"]
+            .reasoning_effort
+            .as_deref(),
+        Some("low")
+    );
+    assert_eq!(
+        payload.global.model_profiles["gemini-4-hydrogen-low"]
+            .reasoning_effort
+            .as_deref(),
+        Some("low")
+    );
+    assert_eq!(
+        payload.global.model_profiles["gemini-4-hydrogen-medium"]
+            .reasoning_effort
+            .as_deref(),
+        Some("medium")
+    );
+    assert_eq!(
+        payload.global.model_profiles["gemini-4-hydrogen-xhigh"]
+            .reasoning_effort
+            .as_deref(),
+        Some("xhigh")
+    );
+
+    let catalog = client.list_model_catalog().await.expect("list catalog");
+    assert_eq!(
+        catalog.providers["vertex"].models[0].id,
+        "gemini-4-hydrogen"
     );
 
     let starter = payload

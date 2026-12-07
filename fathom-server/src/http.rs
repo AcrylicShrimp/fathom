@@ -1,4 +1,5 @@
 mod actors;
+mod catalog;
 mod config;
 mod executions;
 mod health;
@@ -111,6 +112,12 @@ pub fn build_router(control: ControlPlane) -> Router {
         .route("/v1/config/rollback", post(config::rollback))
         .route("/v1/config/export", get(config::export_config))
         .route("/v1/config/apply", post(config::apply_config))
+        .route("/v1/models/catalog", get(catalog::list_catalog))
+        .route(
+            "/v1/models/providers/{provider_id}/sync",
+            post(catalog::sync_provider),
+        )
+        .route("/v1/models/probe", post(catalog::probe_model))
         .route(
             "/v1/schedules",
             get(schedules::list_schedules).post(schedules::create_schedule),

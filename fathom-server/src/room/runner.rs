@@ -6,7 +6,8 @@ use chrono::DateTime;
 use fathom_capability_domain::{ActionError, CapabilityActionResult, CapabilityDomainContext};
 use fathom_protocol::{
     ActorId, AgentActivityPhase, CompactionTrigger, ExecutionId, ExecutionMode, ExecutionStatus,
-    ManagedAgent, MessageId, ModelProfile, RoomEventKind, RoomId, Schedule, ScheduleRunOutcome,
+    ManagedAgent, MessageId, ModelProfile, ModelProvider, RoomEventKind, RoomId, Schedule,
+    ScheduleRunOutcome,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -330,14 +331,13 @@ impl ManagedAgentRunner {
                 .model_profile_id
                 .as_deref()
                 .unwrap_or(&snapshot.payload.global.default_model_profile_id);
-            let Some(model_profile) = snapshot
+            let Some((model_provider, model_profile)) = snapshot
                 .payload
                 .global
-                .model_profiles
-                .get(profile_id)
-                .cloned()
+                .resolve_model_profile(profile_id)
+                .map(|(provider, profile)| (provider.clone(), profile.clone()))
             else {
-                let detail = format!("missing model profile `{profile_id}`");
+                let detail = format!("missing model profile or provider for `{profile_id}`");
                 self.control
                     .record_turn_failure_friction(&self.room_id, &self.actor_id, &detail);
                 summary.failure_detail = Some(detail);
@@ -367,7 +367,12 @@ impl ManagedAgentRunner {
                 .should_hard_compact(&model_profile)
             {
                 let _ = self
-                    .execute_compaction(&model_profile, CompactionTrigger::HardBudget, None)
+                    .execute_compaction(
+                        &model_provider,
+                        &model_profile,
+                        CompactionTrigger::HardBudget,
+                        None,
+                    )
                     .await;
             }
 
@@ -380,7 +385,7 @@ impl ManagedAgentRunner {
 
             let outcome = match self
                 .responses
-                .invoke(&model_profile, &prompt_items, &tools)
+                .invoke(&model_provider, &model_profile, &prompt_items, &tools)
                 .await
             {
                 Ok(outcome) => outcome,
@@ -388,7 +393,12 @@ impl ManagedAgentRunner {
                     overflow_retried = true;
                     let _ = self.sync_epoch();
                     if self
-                        .execute_compaction(&model_profile, CompactionTrigger::Overflow, None)
+                        .execute_compaction(
+                            &model_provider,
+                            &model_profile,
+                            CompactionTrigger::Overflow,
+                            None,
+                        )
                         .await
                     {
                         continue;
@@ -813,6 +823,7 @@ impl ManagedAgentRunner {
                     let _ = self.sync_epoch();
                     self_compacted = self
                         .execute_compaction(
+                            &model_provider,
                             &model_profile,
                             CompactionTrigger::SelfRequested,
                             focus.as_deref(),
@@ -843,7 +854,7 @@ impl ManagedAgentRunner {
         summary
     }
 
-    fn active_agent_and_profile(&self) -> Option<(ManagedAgent, ModelProfile)> {
+    fn active_agent_and_profile(&self) -> Option<(ManagedAgent, ModelProvider, ModelProfile)> {
         let snapshot = self.control.snapshot();
         let actor = snapshot.payload.actors.get(&self.actor_id)?;
         if actor.disabled {
@@ -854,17 +865,13 @@ impl ManagedAgentRunner {
             .model_profile_id
             .as_deref()
             .unwrap_or(&snapshot.payload.global.default_model_profile_id);
-        let profile = snapshot
-            .payload
-            .global
-            .model_profiles
-            .get(profile_id)?
-            .clone();
-        Some((managed_agent, profile))
+        let (provider, profile) = snapshot.payload.global.resolve_model_profile(profile_id)?;
+        Some((managed_agent, provider.clone(), profile.clone()))
     }
 
     async fn run_external_compaction(&mut self, trigger: CompactionTrigger, focus: Option<String>) {
-        let Some((_managed_agent, model_profile)) = self.active_agent_and_profile() else {
+        let Some((_managed_agent, model_provider, model_profile)) = self.active_agent_and_profile()
+        else {
             return;
         };
         if let Err(err) = self.sync_epoch() {
@@ -879,12 +886,13 @@ impl ManagedAgentRunner {
         let _activity =
             ActivityGuard::new_idle_on_drop(&self.control, &self.room_id, &self.actor_id);
         let _ = self
-            .execute_compaction(&model_profile, trigger, focus.as_deref())
+            .execute_compaction(&model_provider, &model_profile, trigger, focus.as_deref())
             .await;
     }
 
     async fn maybe_run_soft_idle_compaction(&mut self) {
-        let Some((_managed_agent, model_profile)) = self.active_agent_and_profile() else {
+        let Some((_managed_agent, model_provider, model_profile)) = self.active_agent_and_profile()
+        else {
             return;
         };
         if self.sync_epoch().is_err() {
@@ -898,13 +906,19 @@ impl ManagedAgentRunner {
             let _activity =
                 ActivityGuard::new_idle_on_drop(&self.control, &self.room_id, &self.actor_id);
             let _ = self
-                .execute_compaction(&model_profile, CompactionTrigger::SoftIdle, None)
+                .execute_compaction(
+                    &model_provider,
+                    &model_profile,
+                    CompactionTrigger::SoftIdle,
+                    None,
+                )
                 .await;
         }
     }
 
     async fn execute_compaction(
         &mut self,
+        provider: &ModelProvider,
         profile: &ModelProfile,
         trigger: CompactionTrigger,
         focus: Option<&str>,
@@ -926,6 +940,7 @@ impl ManagedAgentRunner {
         let budget = CompactionBudget::from_profile(profile);
         let (summary_text, fallback_drop) = match summarize_compaction_plan(
             &self.responses,
+            provider,
             profile,
             &self.actor_id,
             &self.room_id,

@@ -11,9 +11,9 @@ use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use fathom_protocol::{
     ActorId, CommitConfigGenerationRequest, CreateActorRequest, CreateRoomRequest,
-    CreateScheduleRequest, MemoryId, ModelApi, ModelProfile, RoomEvent, RoomEventKind, RoomId,
-    SYSTEM_FRICTION_MEMORY_ID, ScheduleId, ScheduleRun, ScheduleRunOutcome, ScheduleSpecKind,
-    UpdateScheduleRequest, UpsertManagedAgentInput,
+    CreateScheduleRequest, MemoryId, ModelApi, ModelProfile, ModelProvider, RoomEvent,
+    RoomEventKind, RoomId, SYSTEM_FRICTION_MEMORY_ID, ScheduleId, ScheduleRun, ScheduleRunOutcome,
+    ScheduleSpecKind, UpdateScheduleRequest, UpsertManagedAgentInput,
 };
 use fathom_server::{ControlPlane, ServerOptions, start_server};
 use serde_json::{Value, json};
@@ -216,14 +216,22 @@ fn register_watch_model(control: &ControlPlane, mock_url: &str) {
     let snap = control.snapshot();
     let mut payload = snap.payload.clone();
     payload.global.router_model_profile_id = None;
+    payload.global.model_providers.insert(
+        "watch-provider".to_string(),
+        ModelProvider {
+            id: "watch-provider".to_string(),
+            api: ModelApi::OpenResponses,
+            base_url: mock_url.to_string(),
+            api_key_env: None,
+            catalog_provider: None,
+        },
+    );
     payload.global.model_profiles.insert(
         "watch-profile".to_string(),
         ModelProfile {
             id: "watch-profile".to_string(),
-            api: ModelApi::OpenResponses,
-            base_url: mock_url.to_string(),
+            provider_id: "watch-provider".to_string(),
             model: "watch-model".to_string(),
-            api_key_env: None,
             temperature: None,
             max_tokens: Some(1024),
             context_window: Some(32_768),

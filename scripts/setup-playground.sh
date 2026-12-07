@@ -29,16 +29,19 @@ for arg in "$@"; do
 Usage: $(basename "$0") [--reset | --stop]
 
 Environment overrides:
-  PLAYGROUND_DIR         Playground base directory (default: /tmp/fathom-playground)
-  ADDR                   Server listen socket addr (default: 127.0.0.1:7700)
-  ROOM_ID                Initial room id (default: kickoff)
-  MODEL_API              Model wire protocol: open_responses or gemini (default: open_responses)
-  MODEL_BASE_URL         Model API base URL
-  MODEL_NAME             Primary model identifier
-  MODEL_API_KEY_ENV      Env var name holding API key (empty for GCP ADC when gemini)
-  MODEL_CONTEXT_WINDOW   Override model context_window (default: 1048576 for gemini, 32768 otherwise)
-  ROUTER_MODEL_NAME      Optional separate model for attention router (default: MODEL_NAME)
-  ROUTER_REASONING_EFFORT Override router reasoning effort (default: low)
+  PLAYGROUND_DIR          Playground base directory (default: /tmp/fathom-playground)
+  ADDR                    Server listen socket addr (default: 127.0.0.1:7700)
+  ROOM_ID                 Initial room id (default: kickoff)
+  MODEL_PROVIDER_ID       Provider config ID (default: default)
+  MODEL_API               Model wire protocol: open_responses or gemini (default: open_responses)
+  MODEL_BASE_URL          Model API base URL
+  MODEL_NAME              Primary model identifier
+  MODEL_API_KEY_ENV       Env var name holding API key (empty for GCP ADC when gemini)
+  MODEL_CATALOG_PROVIDER  Optional models.dev provider ID (e.g. google-vertex, google, openai)
+  MODEL_CONTEXT_WINDOW    Override model context_window (otherwise synced from catalog)
+  MODEL_REASONING_EFFORT  Override default reasoning effort (otherwise synced from catalog)
+  ROUTER_MODEL_NAME       Optional separate model for attention router (default: MODEL_NAME)
+  ROUTER_REASONING_EFFORT Override router reasoning effort (otherwise lowest synced effort)
 EOF
             exit 0
             ;;
@@ -205,11 +208,14 @@ PLAYGROUND_BASE_URL="${BASE_URL}" \
 PLAYGROUND_TOKEN="${TOKEN}" \
 PLAYGROUND_DIR="${PLAYGROUND_DIR}" \
 PLAYGROUND_ROOM_ID="${ROOM_ID}" \
+MODEL_PROVIDER_ID="${MODEL_PROVIDER_ID:-default}" \
 MODEL_API="${MODEL_API:-open_responses}" \
 MODEL_BASE_URL="${MODEL_BASE_URL:-http://127.0.0.1:8000/v1/responses}" \
 MODEL_NAME="${MODEL_NAME:-Inkling-2-Mini-Unbound-oQ4e}" \
 MODEL_API_KEY_ENV="${MODEL_API_KEY_ENV:-OMLX_API_KEY}" \
+MODEL_CATALOG_PROVIDER="${MODEL_CATALOG_PROVIDER:-}" \
 MODEL_CONTEXT_WINDOW="${MODEL_CONTEXT_WINDOW:-}" \
+MODEL_REASONING_EFFORT="${MODEL_REASONING_EFFORT:-}" \
 ROUTER_MODEL_NAME="${ROUTER_MODEL_NAME:-}" \
 ROUTER_REASONING_EFFORT="${ROUTER_REASONING_EFFORT:-}" \
 python3 - <<'PY'
@@ -235,7 +241,7 @@ def api(method, path, body=None):
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=20) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as err:
@@ -245,51 +251,80 @@ def api(method, path, body=None):
 exported = api("GET", "/v1/config/export")
 gen_id = exported["generation"]["gen_id"]
 cfg_payload = exported["generation"]["payload"]
+
+provider_id = os.environ.get("MODEL_PROVIDER_ID", "default").strip() or "default"
 model_api = os.environ.get("MODEL_API", "open_responses").strip() or "open_responses"
-model_base_url = os.environ["MODEL_BASE_URL"]
-model_name = os.environ["MODEL_NAME"]
+model_base_url = os.environ["MODEL_BASE_URL"].strip()
+model_name = os.environ["MODEL_NAME"].strip()
 model_api_key_env = os.environ.get("MODEL_API_KEY_ENV", "").strip() or None
-default_ctx = 1048576 if model_api == "gemini" else 32768
+catalog_provider = os.environ.get("MODEL_CATALOG_PROVIDER", "").strip() or None
 ctx_raw = os.environ.get("MODEL_CONTEXT_WINDOW", "").strip()
-model_ctx = int(ctx_raw) if ctx_raw else default_ctx
+ctx_override = int(ctx_raw) if ctx_raw else None
+default_effort_override = os.environ.get("MODEL_REASONING_EFFORT", "").strip() or None
 router_model_name = os.environ.get("ROUTER_MODEL_NAME", "").strip() or model_name
-router_effort = os.environ.get("ROUTER_REASONING_EFFORT", "").strip() or "low"
+router_effort_override = os.environ.get("ROUTER_REASONING_EFFORT", "").strip() or None
+
+cfg_payload["global"]["model_providers"][provider_id] = {
+    "id": provider_id,
+    "api": model_api,
+    "base_url": model_base_url,
+    "api_key_env": model_api_key_env,
+    "catalog_provider": catalog_provider,
+}
 cfg_payload["global"]["default_model_profile_id"] = "default"
 cfg_payload["global"]["router_model_profile_id"] = "router"
 
-def make_profile(pid, model, temp, max_tokens, effort):
+def make_profile(pid, model, temp, max_tokens, ctx, effort):
     return {
         "id": pid,
-        "api": model_api,
-        "base_url": model_base_url,
+        "provider_id": provider_id,
         "model": model,
-        "api_key_env": model_api_key_env,
         "temperature": temp,
         "max_tokens": max_tokens,
-        "context_window": model_ctx,
+        "context_window": ctx,
         "reasoning_effort": effort,
     }
 
-profiles = {
-    "default": make_profile("default", model_name, 0.2, None, "high"),
-    "router": make_profile("router", router_model_name, 0.0, 512, router_effort),
-}
-if model_api == "gemini":
-    med_id, low_id = (
-        ("hydrogen-medium", "hydrogen-low")
-        if model_name.strip() == "gemini-4-hydrogen"
-        else ("medium", "low")
+def build_profiles(spec):
+    ctx = ctx_override if ctx_override is not None else (spec.get("context_window") if spec else None)
+    efforts = list(spec.get("reasoning_efforts", [])) if spec else []
+    default_effort = default_effort_override or (
+        "high" if "high" in efforts else (efforts[-1] if efforts else None)
     )
-    profiles[med_id] = make_profile(med_id, model_name, 0.2, None, "medium")
-    profiles[low_id] = make_profile(low_id, model_name, 0.2, None, "low")
+    router_effort = router_effort_override or (efforts[0] if efforts else None)
+    profiles = {
+        "default": make_profile("default", model_name, 0.2, None, ctx, default_effort),
+        "router": make_profile("router", router_model_name, 0.0, 512, ctx, router_effort),
+    }
+    for eff in efforts:
+        if eff == default_effort:
+            continue
+        tier_id = f"{model_name}-{eff}"
+        profiles[tier_id] = make_profile(tier_id, model_name, 0.2, None, ctx, eff)
+    return profiles
 
-cfg_payload["global"]["model_profiles"] = profiles
+initial_profiles = build_profiles(None)
+cfg_payload["global"]["model_profiles"] = initial_profiles
 committed = api("POST", "/v1/config/generations", {
     "parent_gen_id": gen_id,
-    "reason": "configure playground model profiles",
+    "reason": "configure playground model provider and initial profiles",
     "payload": cfg_payload,
 })
 gen_id = committed["generation"]["gen_id"]
+
+sync_resp = api("POST", f"/v1/models/providers/{provider_id}/sync", {"force_refresh": False})
+catalog = sync_resp.get("catalog", {})
+spec = next((m for m in catalog.get("models", []) if m.get("id") == model_name), None)
+enriched_profiles = build_profiles(spec)
+if enriched_profiles != initial_profiles:
+    cfg_payload = committed["generation"]["payload"]
+    cfg_payload["global"]["model_profiles"] = enriched_profiles
+    committed = api("POST", "/v1/config/generations", {
+        "parent_gen_id": gen_id,
+        "reason": "apply synced catalog specs to playground model profiles",
+        "payload": cfg_payload,
+    })
+    gen_id = committed["generation"]["gen_id"]
 
 managed_agents = [
     {

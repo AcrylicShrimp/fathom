@@ -3,13 +3,14 @@ use std::net::SocketAddr;
 
 use fathom_protocol::{
     Actor, ActorId, BootConfig, ConfigGeneration, ConfigGenerationStatus, ConfigPayload,
-    GlobalConfig, MemoryId, ModelApi, ModelProfile,
+    GlobalConfig, MemoryId, ModelApi, ModelProfile, ModelProvider,
 };
 
 use crate::error::AppError;
 use crate::util::now_unix_ms;
 
 pub const DEFAULT_ADMIN_ACTOR_ID: &str = "admin";
+pub const DEFAULT_MODEL_PROVIDER_ID: &str = "local";
 pub const DEFAULT_MODEL_PROFILE_ID: &str = "default";
 pub const DEFAULT_ROUTER_MODEL_PROFILE_ID: &str = "router";
 pub const DEFAULT_MAX_BOOT_ATTEMPTS: u32 = 3;
@@ -30,15 +31,25 @@ pub fn default_genesis_payload(listen_addr: &str) -> ConfigPayload {
     let now = now_unix_ms();
     let admin_id = ActorId::new(DEFAULT_ADMIN_ACTOR_ID);
 
+    let mut model_providers = BTreeMap::new();
+    model_providers.insert(
+        DEFAULT_MODEL_PROVIDER_ID.to_string(),
+        ModelProvider {
+            id: DEFAULT_MODEL_PROVIDER_ID.to_string(),
+            api: ModelApi::OpenResponses,
+            base_url: "http://127.0.0.1:8000/v1/responses".to_string(),
+            api_key_env: None,
+            catalog_provider: None,
+        },
+    );
+
     let mut model_profiles = BTreeMap::new();
     model_profiles.insert(
         DEFAULT_MODEL_PROFILE_ID.to_string(),
         ModelProfile {
             id: DEFAULT_MODEL_PROFILE_ID.to_string(),
-            api: ModelApi::OpenResponses,
-            base_url: "http://127.0.0.1:8000/v1/responses".to_string(),
+            provider_id: DEFAULT_MODEL_PROVIDER_ID.to_string(),
             model: "default-model".to_string(),
-            api_key_env: None,
             temperature: Some(0.2),
             max_tokens: None,
             context_window: Some(32_768),
@@ -49,10 +60,8 @@ pub fn default_genesis_payload(listen_addr: &str) -> ConfigPayload {
         DEFAULT_ROUTER_MODEL_PROFILE_ID.to_string(),
         ModelProfile {
             id: DEFAULT_ROUTER_MODEL_PROFILE_ID.to_string(),
-            api: ModelApi::OpenResponses,
-            base_url: "http://127.0.0.1:8000/v1/responses".to_string(),
+            provider_id: DEFAULT_MODEL_PROVIDER_ID.to_string(),
             model: "default-model".to_string(),
-            api_key_env: None,
             temperature: Some(0.0),
             max_tokens: Some(512),
             context_window: Some(32_768),
@@ -84,6 +93,7 @@ pub fn default_genesis_payload(listen_addr: &str) -> ConfigPayload {
             ).to_string(),
             default_model_profile_id: DEFAULT_MODEL_PROFILE_ID.to_string(),
             router_model_profile_id: Some(DEFAULT_ROUTER_MODEL_PROFILE_ID.to_string()),
+            model_providers,
             model_profiles,
             policy_rules: Vec::new(),
             max_boot_attempts: DEFAULT_MAX_BOOT_ATTEMPTS,
@@ -142,6 +152,20 @@ pub fn validate_config_payload(payload: &ConfigPayload) -> Result<(), AppError> 
         }
     }
 
+    for (key, provider) in &payload.global.model_providers {
+        if key.trim().is_empty() || key != &provider.id {
+            return Err(AppError::BadRequest(format!(
+                "model provider key `{key}` must match provider.id `{}` and be non-empty",
+                provider.id
+            )));
+        }
+        if provider.base_url.trim().is_empty() {
+            return Err(AppError::BadRequest(format!(
+                "model provider `{key}` must specify non-empty base_url"
+            )));
+        }
+    }
+
     for (key, profile) in &payload.global.model_profiles {
         if key.trim().is_empty() || key != &profile.id {
             return Err(AppError::BadRequest(format!(
@@ -149,9 +173,19 @@ pub fn validate_config_payload(payload: &ConfigPayload) -> Result<(), AppError> 
                 profile.id
             )));
         }
-        if profile.base_url.trim().is_empty() || profile.model.trim().is_empty() {
+        if profile.model.trim().is_empty() {
             return Err(AppError::BadRequest(format!(
-                "model profile `{key}` must specify non-empty base_url and model"
+                "model profile `{key}` must specify non-empty model"
+            )));
+        }
+        if !payload
+            .global
+            .model_providers
+            .contains_key(&profile.provider_id)
+        {
+            return Err(AppError::BadRequest(format!(
+                "model profile `{key}` references unknown provider_id `{}`",
+                profile.provider_id
             )));
         }
         if profile.context_window == Some(0) {
