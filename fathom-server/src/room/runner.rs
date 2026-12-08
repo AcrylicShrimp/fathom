@@ -128,6 +128,7 @@ pub(super) fn spawn_runner(
     responses: ModelClient,
     config: RoomRuntimeConfig,
     kernel_tx: mpsc::UnboundedSender<KernelCommand>,
+    actor_turn_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> RunnerHandle {
     let (tx, rx) = mpsc::unbounded_channel();
     let cancel_map = Arc::new(Mutex::new(BTreeMap::new()));
@@ -142,6 +143,7 @@ pub(super) fn spawn_runner(
             responses,
             config,
             kernel_tx,
+            actor_turn_lock,
             epoch: None,
             pending_mid_turn_window: None,
             cancel_map: cancel_map_for_task,
@@ -160,6 +162,7 @@ struct ManagedAgentRunner {
     responses: ModelClient,
     config: RoomRuntimeConfig,
     kernel_tx: mpsc::UnboundedSender<KernelCommand>,
+    actor_turn_lock: Arc<tokio::sync::Mutex<()>>,
     epoch: Option<PromptEpoch>,
     pending_mid_turn_window: Option<(u64, u64)>,
     cancel_map: Arc<Mutex<BTreeMap<ExecutionId, AbortHandle>>>,
@@ -263,6 +266,84 @@ impl ManagedAgentRunner {
                 continue;
             }
 
+            if pending_wake_seq <= last_processed_seq && pending_schedules.is_empty() {
+                continue;
+            }
+
+            // Acquire this actor's cross-room FIFO turn lock while aggregating any new room commands.
+            let actor_turn_lock = self.actor_turn_lock.clone();
+            let actor_turn_guard = {
+                let lock_fut = actor_turn_lock.lock_owned();
+                tokio::pin!(lock_fut);
+                loop {
+                    tokio::select! {
+                        guard = &mut lock_fut => break guard,
+                        cmd = rx.recv() => {
+                            match cmd {
+                                Some(cmd) => {
+                                    if !apply_runner_command(
+                                        cmd,
+                                        &mut pending_wake_seq,
+                                        &mut pending_dispatch_id,
+                                        &mut pending_compact,
+                                        &mut pending_schedules,
+                                    ) {
+                                        self.ack_wake_if_pending(
+                                            pending_dispatch_id,
+                                            &mut acked_dispatch_id,
+                                            &mut pending_posted_seq,
+                                        );
+                                        self.abort_all_executions();
+                                        return;
+                                    }
+                                }
+                                None => {
+                                    self.ack_wake_if_pending(
+                                        pending_dispatch_id,
+                                        &mut acked_dispatch_id,
+                                        &mut pending_posted_seq,
+                                    );
+                                    self.abort_all_executions();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            while let Ok(cmd) = rx.try_recv() {
+                if !apply_runner_command(
+                    cmd,
+                    &mut pending_wake_seq,
+                    &mut pending_dispatch_id,
+                    &mut pending_compact,
+                    &mut pending_schedules,
+                ) {
+                    self.ack_wake_if_pending(
+                        pending_dispatch_id,
+                        &mut acked_dispatch_id,
+                        &mut pending_posted_seq,
+                    );
+                    self.abort_all_executions();
+                    return;
+                }
+            }
+
+            if pending_wake_seq <= last_processed_seq {
+                self.ack_wake_if_pending(
+                    pending_dispatch_id,
+                    &mut acked_dispatch_id,
+                    &mut pending_posted_seq,
+                );
+            }
+
+            if let Some((trigger, focus)) = pending_compact.take() {
+                drop(actor_turn_guard);
+                self.run_external_compaction(trigger, focus).await;
+                continue;
+            }
+
             if pending_wake_seq > last_processed_seq {
                 let summary = self.run_turn(None).await;
                 last_processed_seq = last_processed_seq
@@ -274,9 +355,8 @@ impl ManagedAgentRunner {
                     self.run_scheduled_turn(&schedule, fired_at_ms).await;
                 last_processed_seq = last_processed_seq.max(last_seen_seq);
                 let _ = reply_tx.send(outcome);
-            } else {
-                continue;
             }
+            drop(actor_turn_guard);
 
             while let Ok(cmd) = rx.try_recv() {
                 if !apply_runner_command(

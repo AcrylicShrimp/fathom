@@ -1,6 +1,6 @@
-use std::time::Duration;
-
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use fathom_protocol::{ActorId, ExecutionId, RoomEvent, RoomId, ScheduleRunOutcome};
 use tokio::sync::{mpsc, watch};
@@ -39,6 +39,21 @@ impl Drop for RoomRuntimeHandle {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct ActorTurnLocks {
+    locks: Arc<Mutex<BTreeMap<ActorId, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl ActorTurnLocks {
+    pub(super) fn lock_for(&self, actor_id: &ActorId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.locks.lock().expect("actor turn locks poisoned");
+        guard
+            .entry(actor_id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
+
 pub struct RoomRuntime;
 
 impl RoomRuntime {
@@ -48,6 +63,7 @@ impl RoomRuntime {
     ) -> Result<RoomRuntimeHandle, AppError> {
         let registry = CapabilityDomainRegistry::build_default_registry(control.clone());
         let responses = control.model_client().clone();
+        let actor_locks = ActorTurnLocks::default();
 
         let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<RuntimeSignal>();
         control.attach_runtime_sender(signal_tx);
@@ -78,6 +94,7 @@ impl RoomRuntime {
                     registry.clone(),
                     responses.clone(),
                     config.clone(),
+                    actor_locks.clone(),
                 );
                 initial_kernels.insert(room.id, handle);
             }
@@ -125,6 +142,7 @@ impl RoomRuntime {
                                             registry.clone(),
                                             responses.clone(),
                                             config.clone(),
+                                            actor_locks.clone(),
                                         );
                                         kernels.insert(room_id.clone(), handle.clone());
                                         handle
@@ -143,6 +161,7 @@ impl RoomRuntime {
                                     &registry,
                                     &responses,
                                     &config,
+                                    &actor_locks,
                                     &room_id,
                                 ) {
                                     kernel.send(KernelCommand::CompactActors { actor_ids, focus });
@@ -159,6 +178,7 @@ impl RoomRuntime {
                                     &registry,
                                     &responses,
                                     &config,
+                                    &actor_locks,
                                     &schedule.room_id,
                                 ) {
                                     kernel.send(KernelCommand::TriggerSchedule {
@@ -201,12 +221,14 @@ impl RoomRuntime {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_room_kernel(
     kernels: &mut BTreeMap<RoomId, RoomKernelHandle>,
     control: &ControlPlane,
     registry: &CapabilityDomainRegistry,
     responses: &ModelClient,
     config: &RoomRuntimeConfig,
+    actor_locks: &ActorTurnLocks,
     room_id: &RoomId,
 ) -> Option<RoomKernelHandle> {
     if let Some(existing) = kernels.get(room_id) {
@@ -223,6 +245,7 @@ fn ensure_room_kernel(
         registry.clone(),
         responses.clone(),
         config.clone(),
+        actor_locks.clone(),
     );
     kernels.insert(room_id.clone(), handle.clone());
     Some(handle)

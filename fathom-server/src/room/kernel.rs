@@ -16,7 +16,7 @@ use crate::scheduler::ScheduledTurnOutcome;
 
 use super::router;
 use super::runner::{RunnerCommand, RunnerHandle, spawn_runner};
-use super::runtime::{RoomRuntimeConfig, execution_event_targets_agent};
+use super::runtime::{ActorTurnLocks, RoomRuntimeConfig, execution_event_targets_agent};
 
 const MAX_DEBOUNCE_WAIT_MS: u64 = 10_000;
 
@@ -388,6 +388,7 @@ pub(super) fn spawn_room_kernel(
     registry: CapabilityDomainRegistry,
     responses: ModelClient,
     config: RoomRuntimeConfig,
+    actor_locks: ActorTurnLocks,
 ) -> RoomKernelHandle {
     let (tx, rx) = mpsc::unbounded_channel();
     let self_tx = tx.clone();
@@ -401,6 +402,7 @@ pub(super) fn spawn_room_kernel(
             registry,
             responses,
             config,
+            actor_locks,
             self_tx,
         );
         kernel.run(rx).await;
@@ -414,6 +416,7 @@ struct RoomKernel {
     registry: CapabilityDomainRegistry,
     responses: ModelClient,
     config: RoomRuntimeConfig,
+    actor_locks: ActorTurnLocks,
     self_tx: mpsc::UnboundedSender<KernelCommand>,
     participants: Vec<(ActorId, u64)>,
     runners: BTreeMap<ActorId, RunnerHandle>,
@@ -433,6 +436,7 @@ impl RoomKernel {
         registry: CapabilityDomainRegistry,
         responses: ModelClient,
         config: RoomRuntimeConfig,
+        actor_locks: ActorTurnLocks,
         self_tx: mpsc::UnboundedSender<KernelCommand>,
     ) -> Self {
         sort_participants(&mut initial_participants);
@@ -443,6 +447,7 @@ impl RoomKernel {
             registry,
             responses,
             config,
+            actor_locks,
             self_tx,
             participants: initial_participants,
             runners: BTreeMap::new(),
@@ -588,22 +593,29 @@ impl RoomKernel {
                         sort_participants(&mut self.participants);
                     }
                     if is_enabled_managed_agent(&snapshot, target_actor_id) {
+                        let is_self_join = &event.actor_id == target_actor_id;
                         let runner_was_absent = !self.runners.contains_key(target_actor_id);
                         if runner_was_absent {
+                            let initial_last_seq = if is_self_join {
+                                event.seq
+                            } else {
+                                event.seq.saturating_sub(1)
+                            };
                             let handle = spawn_runner(
                                 self.room_id.clone(),
                                 target_actor_id.clone(),
-                                event.seq.saturating_sub(1),
+                                initial_last_seq,
                                 false,
                                 self.control.clone(),
                                 self.registry.clone(),
                                 self.responses.clone(),
                                 self.config.clone(),
                                 self.self_tx.clone(),
+                                self.actor_locks.lock_for(target_actor_id),
                             );
                             self.runners.insert(target_actor_id.clone(), handle);
                         }
-                        if was_new || runner_was_absent {
+                        if (was_new || runner_was_absent) && !is_self_join {
                             immediate_join_wakes
                                 .entry(target_actor_id.clone())
                                 .and_modify(|s| *s = (*s).max(batch_max_seq))
@@ -899,6 +911,7 @@ impl RoomKernel {
 
         for actor_id in active_participant_agents {
             if !self.runners.contains_key(&actor_id) {
+                let lock = self.actor_locks.lock_for(&actor_id);
                 let handle = spawn_runner(
                     self.room_id.clone(),
                     actor_id.clone(),
@@ -909,6 +922,7 @@ impl RoomKernel {
                     self.responses.clone(),
                     self.config.clone(),
                     self.self_tx.clone(),
+                    lock,
                 );
                 self.runners.insert(actor_id, handle);
             }

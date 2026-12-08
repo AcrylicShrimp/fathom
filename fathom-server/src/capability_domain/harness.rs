@@ -51,11 +51,15 @@ const RECENT_GENERATION_LIMIT: usize = 10;
 
 pub struct HarnessDomain {
     control: ControlPlane,
+    config_mutation_lock: tokio::sync::Mutex<()>,
 }
 
 impl HarnessDomain {
     pub fn new(control: ControlPlane) -> Self {
-        Self { control }
+        Self {
+            control,
+            config_mutation_lock: tokio::sync::Mutex::new(()),
+        }
     }
 }
 
@@ -587,12 +591,18 @@ impl CapabilityDomain for HarnessDomain {
                 HARNESS_CREATE_WORKSPACE_KEY => self.create_workspace(&actor_id, args),
                 HARNESS_DELETE_WORKSPACE_KEY => self.delete_workspace(&actor_id, args),
                 HARNESS_LIST_ACTORS_KEY => self.list_actors(&actor_id, args),
-                HARNESS_CREATE_ACTOR_KEY => self.create_actor(&actor_id, args),
-                HARNESS_UPDATE_ACTOR_KEY => self.update_actor(&actor_id, args),
-                HARNESS_UPSERT_MANAGED_AGENT_KEY => self.upsert_managed_agent(&actor_id, args),
-                HARNESS_DELETE_MANAGED_AGENT_KEY => self.delete_managed_agent(&actor_id, args),
+                HARNESS_CREATE_ACTOR_KEY => self.create_actor(&actor_id, args).await,
+                HARNESS_UPDATE_ACTOR_KEY => self.update_actor(&actor_id, args).await,
+                HARNESS_UPSERT_MANAGED_AGENT_KEY => {
+                    self.upsert_managed_agent(&actor_id, args).await
+                }
+                HARNESS_DELETE_MANAGED_AGENT_KEY => {
+                    self.delete_managed_agent(&actor_id, args).await
+                }
                 HARNESS_GET_CONFIG_KEY => self.get_config(&actor_id, args),
-                HARNESS_UPDATE_GLOBAL_CONFIG_KEY => self.update_global_config(&actor_id, args),
+                HARNESS_UPDATE_GLOBAL_CONFIG_KEY => {
+                    self.update_global_config(&actor_id, args).await
+                }
                 HARNESS_ROLLBACK_CONFIG_KEY => self.rollback_config(&actor_id, args).await,
                 HARNESS_CANCEL_EXECUTION_KEY => self.cancel_execution(&actor_id, args).await,
                 HARNESS_COMPACT_ROOM_KEY => self.compact_room(&room_id, &actor_id, args),
@@ -1343,15 +1353,12 @@ impl HarnessDomain {
         Ok(out)
     }
 
-    fn create_actor(
+    async fn create_actor(
         &self,
         caller: &ActorId,
         args: Value,
     ) -> Result<String, CapabilityActionResult> {
         let args: CreateActorArgs = parse_args("harness__create_actor", args)?;
-        let parent_gen_id = args
-            .parent_gen_id
-            .unwrap_or_else(|| self.control.snapshot().gen_id);
         let id = ActorId::new(parse_non_empty(&args.id, "id")?);
         let managed_agent = args.managed_agent.map(|ma| UpsertManagedAgentInput {
             soul: ma.soul,
@@ -1361,6 +1368,11 @@ impl HarnessDomain {
                 .filter(|s| !s.is_empty()),
             capability_domains: ma.capability_domains,
         });
+
+        let _guard = self.config_mutation_lock.lock().await;
+        let parent_gen_id = args
+            .parent_gen_id
+            .unwrap_or_else(|| self.control.snapshot().gen_id);
 
         let (rec, gen_rec) = self
             .control
@@ -1387,7 +1399,7 @@ impl HarnessDomain {
         ))
     }
 
-    fn update_actor(
+    async fn update_actor(
         &self,
         caller: &ActorId,
         args: Value,
@@ -1403,6 +1415,8 @@ impl HarnessDomain {
             ));
         }
         let target_id = ActorId::new(parse_non_empty(&args.actor_id, "actor_id")?);
+
+        let _guard = self.config_mutation_lock.lock().await;
         let parent_gen_id = args
             .parent_gen_id
             .unwrap_or_else(|| self.control.snapshot().gen_id);
@@ -1433,13 +1447,15 @@ impl HarnessDomain {
         ))
     }
 
-    fn upsert_managed_agent(
+    async fn upsert_managed_agent(
         &self,
         caller: &ActorId,
         args: Value,
     ) -> Result<String, CapabilityActionResult> {
         let args: UpsertManagedAgentArgs = parse_args("harness__upsert_managed_agent", args)?;
         let target_id = ActorId::new(parse_non_empty(&args.actor_id, "actor_id")?);
+
+        let _guard = self.config_mutation_lock.lock().await;
         let snapshot = self.control.snapshot();
         let parent_gen_id = args.parent_gen_id.unwrap_or(snapshot.gen_id);
         let existing = snapshot.payload.managed_agents.get(&target_id);
@@ -1482,13 +1498,15 @@ impl HarnessDomain {
         ))
     }
 
-    fn delete_managed_agent(
+    async fn delete_managed_agent(
         &self,
         caller: &ActorId,
         args: Value,
     ) -> Result<String, CapabilityActionResult> {
         let args: DeleteManagedAgentArgs = parse_args("harness__delete_managed_agent", args)?;
         let target_id = ActorId::new(parse_non_empty(&args.actor_id, "actor_id")?);
+
+        let _guard = self.config_mutation_lock.lock().await;
         let parent_gen_id = args
             .parent_gen_id
             .unwrap_or_else(|| self.control.snapshot().gen_id);
@@ -1531,7 +1549,7 @@ impl HarnessDomain {
         Ok(format_generation_detail(&active, Some(&list.generations)))
     }
 
-    fn update_global_config(
+    async fn update_global_config(
         &self,
         caller: &ActorId,
         args: Value,
@@ -1553,6 +1571,7 @@ impl HarnessDomain {
             ));
         }
 
+        let _guard = self.config_mutation_lock.lock().await;
         let snapshot = self.control.snapshot();
         let parent_gen_id = args.parent_gen_id.unwrap_or(snapshot.gen_id);
         let mut payload = snapshot.payload.clone();
@@ -1679,6 +1698,7 @@ impl HarnessDomain {
         args: Value,
     ) -> Result<String, CapabilityActionResult> {
         let args: RollbackConfigArgs = parse_args("harness__rollback_config", args)?;
+        let _guard = self.config_mutation_lock.lock().await;
         let parent_gen_id = args
             .parent_gen_id
             .unwrap_or_else(|| self.control.snapshot().gen_id);
@@ -1995,8 +2015,9 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        HARNESS_CREATE_ROOM_KEY, HARNESS_LIST_MODEL_CATALOG_KEY, HARNESS_UPDATE_GLOBAL_CONFIG_KEY,
-        HARNESS_UPDATE_ROOM_KEY, HARNESS_UPSERT_MANAGED_AGENT_KEY, HarnessDomain,
+        HARNESS_CREATE_ACTOR_KEY, HARNESS_CREATE_ROOM_KEY, HARNESS_LIST_MODEL_CATALOG_KEY,
+        HARNESS_UPDATE_GLOBAL_CONFIG_KEY, HARNESS_UPDATE_ROOM_KEY,
+        HARNESS_UPSERT_MANAGED_AGENT_KEY, HarnessDomain,
     };
     use crate::control::ControlPlane;
     use axum::Router;
@@ -2424,5 +2445,84 @@ mod tests {
         let room_cleared = control.get_room(&admin, &room_id).expect("get");
         assert_eq!(room_cleared.title, "Mafia Plaza Day 1");
         assert_eq!(room_cleared.max_concurrent_turns, None);
+    }
+
+    #[tokio::test]
+    async fn harness_serializes_concurrent_config_mutations_when_parent_gen_id_omitted() {
+        let dir = tempdir().expect("tempdir");
+        let (control, _) =
+            ControlPlane::open(&dir.path().join("fathom.db"), "127.0.0.1:0").expect("open control");
+        let admin = ActorId::new("admin");
+        let fathom = ActorId::new("fathom");
+        control
+            .create_actor(
+                &admin,
+                CreateActorRequest {
+                    parent_gen_id: 1,
+                    reason: "add fathom".to_string(),
+                    id: fathom,
+                    display_name: "Fathom".to_string(),
+                    profile: "Coordinator".to_string(),
+                    debounce_ms: 0,
+                    disabled: false,
+                    managed_agent: Some(UpsertManagedAgentInput {
+                        soul: "Orchestrate.".to_string(),
+                        model_profile_id: None,
+                        capability_domains: BTreeSet::from(["harness".to_string()]),
+                    }),
+                },
+            )
+            .expect("create fathom");
+
+        let start_gen_id = control.snapshot().gen_id;
+        assert_eq!(start_gen_id, 2);
+
+        let domain = HarnessDomain::new(control.clone());
+        let create_one = |id: &str| {
+            domain.execute(
+                ctx("fathom"),
+                HARNESS_CREATE_ACTOR_KEY,
+                json!({
+                    "id": id,
+                    "display_name": id,
+                    "profile": "Player",
+                    "managed_agent": {
+                        "soul": "Play cleanly.",
+                        "capability_domains": []
+                    }
+                }),
+            )
+        };
+
+        let (r1, r2, r3, r4, r5) = tokio::join!(
+            create_one("p1"),
+            create_one("p2"),
+            create_one("p3"),
+            create_one("p4"),
+            create_one("p5"),
+        );
+
+        let mut seen_gens = BTreeSet::new();
+        for res in [r1, r2, r3, r4, r5] {
+            let out = res.outcome.expect("concurrent create_actor must succeed");
+            let gen_part = out
+                .output
+                .split("gen_id=")
+                .nth(1)
+                .and_then(|s| s.split([',', ')']).next())
+                .and_then(|s| s.parse::<u64>().ok())
+                .expect("extract gen_id");
+            seen_gens.insert(gen_part);
+        }
+
+        assert_eq!(seen_gens, BTreeSet::from([3, 4, 5, 6, 7]));
+        let final_snap = control.snapshot();
+        assert_eq!(final_snap.gen_id, 7);
+        for id in ["p1", "p2", "p3", "p4", "p5"] {
+            assert!(
+                final_snap.payload.actors.contains_key(&ActorId::new(id)),
+                "missing actor `{id}`"
+            );
+        }
     }
 }

@@ -5371,3 +5371,349 @@ async fn scenario_room_max_concurrent_turns_sequential_priority_and_anti_starvat
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn scenario_per_actor_cross_room_serialization_aggregation_and_self_join_suppression() {
+    let dir = tempdir().expect("tempdir");
+    let (mock_url, mock) = MockResponsesServer::start().await;
+
+    let started = start_server(ServerOptions::new(
+        dir.path().join("fathom.db"),
+        "127.0.0.1:0".parse().expect("addr"),
+    ))
+    .await
+    .expect("start server");
+    let control = started.control.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = started.run().await;
+    });
+
+    configure_mock_models(
+        &control,
+        &mock_url,
+        &[("fathom", "mock-fathom"), ("peer", "mock-peer")],
+    )
+    .await;
+
+    let admin = ActorId::new("admin");
+    let alice = ActorId::new("alice");
+    control
+        .create_actor(
+            &admin,
+            CreateActorRequest {
+                parent_gen_id: control.snapshot().gen_id,
+                reason: "add alice".to_string(),
+                id: alice.clone(),
+                display_name: "Alice".to_string(),
+                profile: "Human".to_string(),
+                debounce_ms: 0,
+                disabled: false,
+                managed_agent: None,
+            },
+        )
+        .expect("create alice");
+
+    let fathom = ActorId::new("fathom");
+    let peer = ActorId::new("peer");
+    for (id, name, profile, domains) in [
+        (
+            &fathom,
+            "Fathom",
+            "fathom",
+            std::collections::BTreeSet::from(["harness".to_string()]),
+        ),
+        (&peer, "Peer", "peer", std::collections::BTreeSet::new()),
+    ] {
+        control
+            .create_actor(
+                &admin,
+                CreateActorRequest {
+                    parent_gen_id: control.snapshot().gen_id,
+                    reason: format!("add {id}"),
+                    id: id.clone(),
+                    display_name: name.to_string(),
+                    profile: "Assistant".to_string(),
+                    debounce_ms: 0,
+                    disabled: false,
+                    managed_agent: Some(UpsertManagedAgentInput {
+                        soul: "Follow instructions cleanly.".to_string(),
+                        model_profile_id: Some(profile.to_string()),
+                        capability_domains: domains,
+                    }),
+                },
+            )
+            .expect("create actor");
+    }
+
+    // Enqueue Part A steps: lobby join pass, harness__create_room(self + peer), lobby confirm post.
+    mock.enqueue(
+        "mock-fathom",
+        vec![
+            MockStep::pass(), // #1: lobby join wake
+            MockStep::tool(
+                "harness__create_room",
+                json!({
+                    "id": "room-sub",
+                    "title": "Sub Room",
+                    "participant_ids": ["admin", "fathom", "peer"]
+                }),
+            ), // #2: lobby creates room-sub with fathom self-joining
+            MockStep::tool(
+                "room__post_message",
+                json!({ "content": "Created room-sub." }),
+            ), // #3: lobby finishes create_room turn
+            MockStep::pass(), // #4: room-1 join wake
+            MockStep::pass(), // #5: room-2 join wake
+            MockStep::pass(), // #6: room-3 join wake
+        ],
+    );
+    mock.enqueue("mock-peer", vec![MockStep::pass()]);
+
+    let lobby = control
+        .create_room(
+            &admin,
+            CreateRoomRequest {
+                id: Some(RoomId::new("lobby")),
+                title: "Lobby".to_string(),
+                max_concurrent_turns: None,
+            },
+        )
+        .expect("create lobby");
+    control
+        .append_room_events(
+            &admin,
+            &lobby.id,
+            vec![
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: admin.clone(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: alice.clone(),
+                },
+                RoomEventKind::ParticipantAdded {
+                    target_actor_id: fathom.clone(),
+                },
+            ],
+        )
+        .await
+        .expect("join lobby");
+    mock.wait_for_captured("mock-fathom", 1, Duration::from_secs(3))
+        .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Trigger Part A: fathom adds itself + peer to room-sub.
+    control
+        .append_room_events(
+            &alice,
+            &lobby.id,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-self-join-1".into(),
+                content: "Create room-sub with admin, fathom, and peer.".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("ask create room-sub");
+
+    wait_for_event(&control, &lobby.id, Duration::from_secs(3), |ev| {
+        matches!(
+            &ev.kind,
+            RoomEventKind::MessagePosted { content, .. } if content == "Created room-sub."
+        )
+    })
+    .await;
+    // Peer was added by fathom -> peer wakes in room-sub, whereas fathom added ITSELF -> no self-wake!
+    mock.wait_for_captured("mock-peer", 1, Duration::from_secs(3))
+        .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(mock.captured_for("mock-peer").len(), 1);
+    assert_eq!(
+        mock.captured_for("mock-fathom").len(),
+        3,
+        "fathom must NOT wake on its own ParticipantAdded in room-sub"
+    );
+
+    // Part B: Cross-room per-actor FIFO serialization + wake aggregation.
+    let turn_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let room2_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let room1_started = Arc::new(Notify::new());
+    let dynamic_step = {
+        let turn_order = turn_order.clone();
+        let room2_prompts = room2_prompts.clone();
+        let room1_started = room1_started.clone();
+        MockStep::dynamic(move |body| {
+            let system_text = body["input"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            let room_id = system_text
+                .lines()
+                .find_map(|line| line.strip_prefix("room_id: "))
+                .unwrap_or("unknown")
+                .to_string();
+            let serialized_body = body.to_string();
+
+            turn_order
+                .lock()
+                .expect("turn_order lock")
+                .push(room_id.clone());
+            if room_id == "room-2" {
+                room2_prompts
+                    .lock()
+                    .expect("room2_prompts lock")
+                    .push(serialized_body.clone());
+            }
+
+            if room_id == "room-1" && !serialized_body.contains("r1-msg-2") {
+                room1_started.notify_one();
+                MockStep::pass().with_delay(Duration::from_millis(160))
+            } else {
+                MockStep::pass().with_delay(Duration::from_millis(20))
+            }
+        })
+    };
+    mock.enqueue("mock-fathom", vec![dynamic_step; 4]);
+
+    let r1 = RoomId::new("room-1");
+    let r2 = RoomId::new("room-2");
+    let r3 = RoomId::new("room-3");
+    for (id, title) in [(&r1, "Room 1"), (&r2, "Room 2"), (&r3, "Room 3")] {
+        control
+            .create_room(
+                &admin,
+                CreateRoomRequest {
+                    id: Some(id.clone()),
+                    title: title.to_string(),
+                    max_concurrent_turns: None,
+                },
+            )
+            .expect("create room");
+        control
+            .append_room_events(
+                &admin,
+                id,
+                vec![
+                    RoomEventKind::ParticipantAdded {
+                        target_actor_id: admin.clone(),
+                    },
+                    RoomEventKind::ParticipantAdded {
+                        target_actor_id: alice.clone(),
+                    },
+                    RoomEventKind::ParticipantAdded {
+                        target_actor_id: fathom.clone(),
+                    },
+                ],
+            )
+            .await
+            .expect("join room");
+    }
+
+    mock.wait_for_captured("mock-fathom", 6, Duration::from_secs(3))
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    mock.clear_concurrency_snapshots();
+
+    // Start slow turn in room-1 and wait until room-1's runner actually holds fathom's turn lock.
+    control
+        .append_room_events(
+            &alice,
+            &r1,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-r1-1".into(),
+                content: "r1-msg-1".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("post r1-msg-1");
+    tokio::time::timeout(Duration::from_secs(3), room1_started.notified())
+        .await
+        .expect("room-1 should enter mock turn");
+
+    // While fathom holds lock in room-1:
+    // 1) Queue 2 distinct wakes in room-2 (aggregated into 1 turn while waiting on actor_turn_lock, FIFO #1).
+    control
+        .append_room_events(
+            &alice,
+            &r2,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-r2-1".into(),
+                content: "r2-msg-1".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("post r2-msg-1");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    control
+        .append_room_events(
+            &alice,
+            &r2,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-r2-2".into(),
+                content: "r2-msg-2".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("post r2-msg-2");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // 2) Queue 1 message in room-3 (FIFO #2).
+    control
+        .append_room_events(
+            &alice,
+            &r3,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-r3-1".into(),
+                content: "r3-msg-1".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("post r3-msg-1");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // 3) Queue follow-up in room-1 while room-1 is still busy (joins back of FIFO queue, FIFO #3).
+    control
+        .append_room_events(
+            &alice,
+            &r1,
+            vec![RoomEventKind::MessagePosted {
+                message_id: "msg-r1-2".into(),
+                content: "r1-msg-2".to_string(),
+                in_reply_to: None,
+            }],
+        )
+        .await
+        .expect("post r1-msg-2");
+
+    mock.wait_for_captured("mock-fathom", 10, Duration::from_secs(5))
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(
+        mock.peak_concurrent_among(&["mock-fathom"]),
+        1,
+        "fathom must never execute turns across rooms concurrently"
+    );
+    assert_eq!(
+        *turn_order.lock().expect("turn_order lock"),
+        vec![
+            "room-1".to_string(),
+            "room-2".to_string(),
+            "room-3".to_string(),
+            "room-1".to_string(),
+        ]
+    );
+    let r2_captured = room2_prompts.lock().expect("room2_prompts lock");
+    assert_eq!(
+        r2_captured.len(),
+        1,
+        "room-2 wakes must aggregate into 1 turn"
+    );
+    assert!(r2_captured[0].contains("r2-msg-1"));
+    assert!(r2_captured[0].contains("r2-msg-2"));
+    assert_eq!(mock.captured_for("mock-fathom").len(), 10);
+
+    server_task.abort();
+}
